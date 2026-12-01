@@ -28,13 +28,7 @@ import {
 	getCustomThumbnailVersion,
 } from "@cap/web-backend/src/Storage/custom-thumbnail";
 import { VideosPolicy } from "@cap/web-backend/src/Videos/VideosPolicy";
-import {
-	Comment,
-	type ImageUpload,
-	type Organisation,
-	type Policy,
-	type Video,
-} from "@cap/web-domain";
+import { Comment, type ImageUpload, type Policy, Video } from "@cap/web-domain";
 import { and, eq, type InferSelectModel, isNull, sql } from "drizzle-orm";
 import { Effect, Option } from "effect";
 import type { Metadata } from "next";
@@ -51,6 +45,12 @@ import { getUser } from "@/app/utils/auth";
 import { isAiConfigured } from "@/lib/ai/provider";
 import { completeDesktopSegmentsManifestAndQueue } from "@/lib/desktop-segments-recovery";
 import { isEarlyInstantPlaybackEnabled } from "@/lib/early-instant-playback";
+import { isVideoOverFreePlanDuration } from "@/lib/free-plan-measure";
+import {
+	firstViewDecision,
+	measureFreePlanObjectIfNeeded,
+	remeasureHeldVideoIfNeeded,
+} from "@/lib/free-plan-measure-probe";
 import {
 	getPendingLoomProcessing,
 	startDeferredLoomProcessing,
@@ -451,9 +451,6 @@ export default async function ShareVideoPage(props: PageProps<"/s/[videoId]">) {
 					fps: videos.fps,
 					firstViewEmailSentAt: videos.firstViewEmailSentAt,
 					hasPassword: sql`${videos.password} IS NOT NULL`.mapWith(Boolean),
-					sharedOrganization: {
-						organizationId: sharedVideos.organizationId,
-					},
 					orgSettings: organizations.settings,
 					allowedEmailDomain: organizations.allowedEmailDomain,
 					organizationName: organizations.name,
@@ -471,7 +468,6 @@ export default async function ShareVideoPage(props: PageProps<"/s/[videoId]">) {
 					organizationTombstoneAt: organizations.tombstoneAt,
 				})
 				.from(videos)
-				.leftJoin(sharedVideos, eq(videos.id, sharedVideos.videoId))
 				.innerJoin(users, eq(videos.ownerId, users.id))
 				.leftJoin(videoUploads, eq(videos.id, videoUploads.videoId))
 				.leftJoin(organizations, eq(videos.orgId, organizations.id))
@@ -538,7 +534,6 @@ async function AuthorizedContent({
 		"password" | "settings" | "ownerId" | "archivedAt"
 	> & {
 		owner: InferSelectModel<typeof users>;
-		sharedOrganization: { organizationId: Organisation.OrganisationId } | null;
 		hasPassword: boolean;
 		hasActiveUpload: boolean;
 		activeUploadRawFileKey: string | null;
@@ -613,12 +608,16 @@ async function AuthorizedContent({
 	// Everything below is an independent round trip (DB or storage); each is
 	// started here and awaited together further down, so the page pays for the
 	// slowest one instead of the sum of all of them.
-	const spacesDataPromise: Promise<Spaces[] | null> = user
-		? getDashboardSpacesData(user).catch((error) => {
-				console.error("Failed to fetch spaces data for sharing dialog:", error);
-				return [];
-			})
-		: Promise.resolve(null);
+	const spacesDataPromise: Promise<Spaces[] | null> =
+		user && user.id === video.owner.id
+			? getDashboardSpacesData(user).catch((error) => {
+					console.error(
+						"Failed to fetch spaces data for sharing dialog:",
+						error,
+					);
+					return [];
+				})
+			: Promise.resolve(null);
 
 	const sharedSpacesPromise = getSharedSpacesForVideo(videoId);
 	const viewerCountPromise =
@@ -652,13 +651,86 @@ async function AuthorizedContent({
 				);
 				return false;
 			});
+	const firstViewKey =
+		user?.id !== video.owner.id &&
+		!video.isScreenshot &&
+		!hasActiveUpload &&
+		(video.source.type === "desktopMP4" || video.source.type === "webMP4")
+			? (Video.getRetainedRecordingOutputKey(
+					video.owner.id,
+					videoId,
+					video.source.outputKey,
+				) ?? `${video.owner.id}/${videoId}/result.mp4`)
+			: null;
+	const firstViewPromise =
+		ownerIsPro || firstViewKey === null
+			? Promise.resolve("play" as const)
+			: firstViewDecision(
+					{
+						id: videoId,
+						createdAt: video.createdAt,
+						metadata: video.metadata,
+					},
+					firstViewKey,
+				);
+	const overDurationLimitPromise = ownerIsPro
+		? Promise.resolve(false)
+		: Promise.all([
+				isVideoOverFreePlanDuration({
+					id: videoId,
+					ownerId: video.owner.id,
+					orgId: video.orgId,
+					metadata: video.metadata,
+				}),
+				firstViewPromise,
+			])
+				.then(
+					([overDurationLimit, firstView]) =>
+						overDurationLimit || firstView === "held",
+				)
+				.catch((error) => {
+					console.error(
+						`[ShareVideoPage] Free plan duration check failed for ${videoId}:`,
+						error,
+					);
+					return false;
+				});
+	const playbackPendingPromise = firstViewPromise.then(
+		(firstView) => firstView === "pending",
+	);
+	void overDurationLimitPromise.then((overDurationLimit) => {
+		if (overDurationLimit)
+			remeasureHeldVideoIfNeeded({
+				id: videoId,
+				createdAt: video.createdAt,
+				metadata: video.metadata,
+			});
+	});
+	const playbackLockedPromise = Promise.all([
+		overShareLimitPromise,
+		overDurationLimitPromise,
+		playbackPendingPromise,
+	]).then(([overShareLimit, overDurationLimit, playbackPending]) =>
+		Boolean(overShareLimit || overDurationLimit || playbackPending),
+	);
 	const initialPlaybackSourcePromise =
 		!video.isScreenshot &&
 		!hasActiveUpload &&
 		(video.source.type === "desktopMP4" || video.source.type === "webMP4")
-			? overShareLimitPromise.then((overLimit) =>
-					overLimit ? null : getSharePlaybackSource(video),
-				)
+			? playbackLockedPromise.then(async (locked) => {
+					if (locked) return null;
+					const source = await getSharePlaybackSource(video);
+					if (source && !ownerIsPro)
+						measureFreePlanObjectIfNeeded(
+							{
+								id: videoId,
+								createdAt: video.createdAt,
+								metadata: video.metadata,
+							},
+							source.key,
+						);
+					return source;
+				})
 			: undefined;
 	const initialPlaybackUrlPromise = initialPlaybackSourcePromise?.then(
 		(source) => source?.url ?? null,
@@ -732,46 +804,6 @@ async function AuthorizedContent({
 		}
 		return { customDomain: null, domainVerified: false };
 	})();
-
-	const userOrganizationsPromise = (async () => {
-		if (!userId) return [];
-
-		const [ownedOrganizations, memberOrganizations] = await Promise.all([
-			db()
-				.select({ id: organizations.id, name: organizations.name })
-				.from(organizations)
-				.where(eq(organizations.ownerId, userId)),
-			db()
-				.select({ id: organizations.id, name: organizations.name })
-				.from(organizations)
-				.innerJoin(
-					organizationMembers,
-					eq(organizations.id, organizationMembers.organizationId),
-				)
-				.where(eq(organizationMembers.userId, userId)),
-		]);
-
-		const allOrganizations = [...ownedOrganizations, ...memberOrganizations];
-		const uniqueOrganizationIds = new Set();
-
-		return allOrganizations.filter((organization) => {
-			if (uniqueOrganizationIds.has(organization.id)) return false;
-			uniqueOrganizationIds.add(organization.id);
-			return true;
-		});
-	})();
-
-	const membersListPromise = video.sharedOrganization?.organizationId
-		? db()
-				.select({ userId: organizationMembers.userId })
-				.from(organizationMembers)
-				.where(
-					eq(
-						organizationMembers.organizationId,
-						video.sharedOrganization.organizationId,
-					),
-				)
-		: Promise.resolve([]);
 
 	const commentsPromise = Effect.gen(function* () {
 		const db = yield* Database;
@@ -903,9 +935,9 @@ async function AuthorizedContent({
 			organizationSettings: video.orgSettings,
 		});
 	const canDownloadVideoPromise = viewerDownloadsEnabled
-		? Promise.all([memberCanDownloadPromise, overShareLimitPromise]).then(
-				([memberCanDownload, overShareLimit]) =>
-					memberCanDownload || !overShareLimit,
+		? Promise.all([memberCanDownloadPromise, playbackLockedPromise]).then(
+				([memberCanDownload, playbackLocked]) =>
+					memberCanDownload || !playbackLocked,
 			)
 		: memberCanDownloadPromise;
 
@@ -959,13 +991,13 @@ async function AuthorizedContent({
 		viewerCount,
 		aiGenerationEnabled,
 		screenshotImageUrl,
-		membersList,
-		userOrganizations,
 		{ customDomain, domainVerified },
 		videoOrganizationRole,
 		canDownloadVideo,
 		videoHasEdits,
 		ownerIsOverShareLimit,
+		ownerIsOverDurationLimit,
+		playbackPending,
 		resolvedImages,
 		dashboardDestination,
 		serverPlaybackSource,
@@ -976,13 +1008,13 @@ async function AuthorizedContent({
 		viewerCountPromise,
 		aiGenerationEnabledPromise,
 		screenshotImageUrlPromise,
-		membersListPromise,
-		userOrganizationsPromise,
 		customDomainPromise,
 		videoOrganizationRolePromise,
 		canDownloadVideoPromise,
 		videoHasEditsPromise,
 		overShareLimitPromise,
+		overDurationLimitPromise,
+		playbackPendingPromise,
 		imagesPromise,
 		dashboardDestinationPromise,
 		serverPlaybackSourcePromise,
@@ -1064,15 +1096,13 @@ async function AuthorizedContent({
 		...video,
 		hasActiveUpload,
 		ownerIsOverShareLimit,
+		ownerIsOverDurationLimit,
+		playbackPending,
 		owner: {
 			id: video.owner.id,
 			name: video.owner.name,
 			isPro: ownerIsPro,
 			image: resolvedImages.owner,
-		},
-		organization: {
-			organizationMembers: membersList.map((member) => member.userId),
-			organizationId: video.sharedOrganization?.organizationId ?? undefined,
 		},
 		sharedOrganizations: sharedOrganizations,
 		password: null,
@@ -1147,7 +1177,6 @@ async function AuthorizedContent({
 						}
 						sharedSpaces={sharedSpaces}
 						viewerCount={viewerCount}
-						userOrganizations={userOrganizations}
 						spacesData={spacesData}
 						branding={getSharePageBranding(videoWithOrganizationInfo)}
 						canManageSharePageBranding={canManageOrganizationSettings(
@@ -1182,7 +1211,6 @@ async function AuthorizedContent({
 				views={viewsPromise}
 				customDomain={customDomain}
 				domainVerified={domainVerified}
-				userOrganizations={userOrganizations}
 				viewerId={user?.id ?? null}
 				viewerSignedIn={user !== null}
 				initialView={initialShareView}
