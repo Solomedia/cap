@@ -39,7 +39,7 @@ Anti-goals (failure even if it "works")
 ## 3. Constraints and verified facts
 
 - Upstream merges PRs with **merge commits**, including external PRs (for example "Merge pull request #3775 from yashranaway/fix/shape-track"). Our commits keep their SHAs when upstream merges them. This is what makes patch drop automatic (section 7).
-- Upstream closes PRs that fall behind `main` after about a month. Updating a PR by merging `main` into it keeps it current.
+- Upstream closes PRs that fall behind `main` after about a month. Updating a PR by merging `main` into it keeps it current. Since 2026-12-01 we only do that when the maintainer engages or a conflict appears (section 17).
 - `apps/web/instrumentation.node.ts` runs database migrations on server start. Any image with new migrations changes the production schema on deploy.
 - Upstream `ci.yml` runs on `push` to `main` and on every `pull_request`, on `blacksmith-8vcpu` runners that the fork does not have. About 20 of the 32 inherited workflows trigger on push or pull_request (desktop, GPUI benches, reliability suites).
 - `docker-build-web.yml` already publishes to `ghcr.io/<owner>/cap-web` using the repo owner, so it produces `ghcr.io/solomedia/cap-web` on the fork.
@@ -70,7 +70,7 @@ Making `smg` the default branch means new clones, PR targets and the GitHub UI l
 2. Follow upstream conventions: Biome formatting, tests next to the change, small single-concern diff. New behavior that only makes sense self-hosted goes behind an env var or a self-hosting check.
 3. Open PR #1: `Solomedia:feat/<topic>` → `Solomedia:smg`, merged with a **merge commit** (not squash). This deploys it to us.
 4. Open PR #2: `Solomedia:feat/<topic>` → `CapSoftware/Cap:main`, with "Allow edits by maintainers" on.
-5. Review changes go in as **new commits** on the same branch, then re-merge into `smg`. To refresh against upstream, merge `main` into the branch. **Never rebase a `feat/*` branch after it has been merged into `smg`.**
+5. Review changes go in as **new commits** on the same branch, then re-merge into `smg`. To refresh against upstream, merge `main` into the branch, only when the maintainer engages with the PR or GitHub reports a conflict (section 17). **Never rebase a `feat/*` branch after it has been merged into `smg`.**
 6. Record it in the patch ledger (section 10).
 
 **B. SMG-only change (`internal/<topic>`)**
@@ -136,11 +136,11 @@ Deploy cadence (decided by Hildegar, 2026-11-08): our merges into `smg` deploy *
 - **Patch budget:** minimal diffs in upstream files, behind env flags. The more upstream files we touch, the more syncs conflict.
 - **No SMG-only migrations** (see anti-goals).
 - **One concern per branch.** Small branches merge upstream faster (85% merged, median 28 h in the web scope) and leave our ledger faster.
-- **Upstream etiquette:** answer Greptile the same day, keep PRs current by merging `main`, follow their commit style (`feat(web): …`, `fix(media-server): …`).
+- **Upstream etiquette:** answer Greptile the same day, merge `main` into a PR when the maintainer engages or a conflict appears (section 17), follow their commit style (`feat(web): …`, `fix(media-server): …`).
 
 ## 10. Patch ledger
 
-A table in `SMG.md` with one row per carried change: branch, type (A or B), upstream PR link, state (`In smg`, `PR open`, `Merged upstream`, `Rejected upstream → SMG-only`), and the upstream files it touches.
+A table in `SMG.md` with one row per carried change: branch, type (A or B), upstream PR link, state (`In smg`, `PR open`, `Merged upstream`, `Rejected upstream → SMG-only`, `Closed stale upstream`), and the upstream files it touches.
 
 `git log --first-parent --oneline main..smg` is the source of truth for what we carry. The ledger is the human-readable view and feeds the conflict report in sync PRs.
 
@@ -208,3 +208,12 @@ Decided by Hildegar on 2026-11-19.
 - **MySQL backups:** Railway takes automatic backups and offers point-in-time recovery, so the migration gate (section 6) no longer includes a manual dump. The gate itself is unchanged: read the migrations, add `migrations-approved`, merge by hand.
 - **Missing deployments:** twice (2026-11-13 and 2026-11-19) Railway started no Cap Web deployment for a sync merge into `smg`, not even a skipped one. After merging a sync, check that a deployment shows up; if none does, deploy the commit with `serviceInstanceDeployV2(serviceId, environmentId, commitSha)` and the full 40-character SHA.
 - **Leaving the fork:** the criteria to go back to the official `cap-web` image and keep the fork only for upstream PRs are in `SMG.md`, "When we drop the fork".
+
+## 17. Amendment 2026-12-01: upstream PR branches are refreshed on demand
+
+Decided by Hildegar on 2026-12-01.
+
+- **Why:** none of our six open upstream PRs has had a maintainer review or comment since 2026-11-23. Merging `main` into each branch every week (merge, tests, push) costs time and has not moved any of them.
+- **Rule:** merge `main` into a `feat/*` branch only when the maintainer reviews or comments on its PR, or GitHub reports `CONFLICTING`. Test first, then push, as before. The weekly sync into `smg` is unchanged.
+- **Stale closes:** upstream may close a PR that sits about a month behind `main`. We accept that: the change stays in `smg`, and the ledger row moves to `Closed stale upstream`. Reopen against current `main` only if the maintainer asks for it.
+- **Fork:** treated as long-term. The exit criteria in `SMG.md`, "When we drop the fork", still apply.

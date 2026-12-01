@@ -21,7 +21,7 @@ Flow for every improvement:
 2. Put new behavior behind an environment variable or a self-hosting check, so upstream's hosted product is unaffected by default.
 3. Open a PR into `smg` (merge commit) so we can use it before upstream reviews it.
 4. Open the PR against `CapSoftware/Cap:main` from the same branch, following their conventions (Biome formatting, tests next to the change).
-5. Address review with new commits, and keep it current by merging `main` into it. When upstream merges it, the next sync brings the same commits and our copy disappears with no extra work.
+5. Address review with new commits. Merge `main` into it only when the maintainer reviews or comments on the PR, or GitHub reports a conflict (decided 2026-12-01, see "When we drop the fork"). When upstream merges it, the next sync brings the same commits and our copy disappears with no extra work.
 
 ## Weekly sync (manual, until the sync bot exists)
 
@@ -60,7 +60,7 @@ What we carry on top of upstream. `git log --first-parent --oneline main..smg` i
 | `feat/self-hosted-geoip` | A | [CapSoftware/Cap#4158](https://github.com/CapSoftware/Cap/pull/4158) | In smg ([#21](https://github.com/Solomedia/cap/pull/21), [#23](https://github.com/Solomedia/cap/pull/23)), PR open upstream | `apps/web/app/api/analytics/track/route.ts`, `apps/web/app/api/mobile/[...route]/route.ts`, `packages/env/server.ts`, `apps/web/package.json`, `bun.lock`, `README.md` |
 | `internal/transcript-backfill` | B | Not opened (operator route for our imported backlog) | In smg ([#26](https://github.com/Solomedia/cap/pull/26)) | None: new files only (`apps/web/app/api/internal/transcripts/backfill/route.ts`, `apps/web/lib/transcript-backfill.ts`, its unit test) |
 
-Type A: upstream-able (`feat/*`). Type B: SMG-only (`internal/*`). States: `In smg`, `PR open`, `Merged upstream`, `Rejected upstream → SMG-only`.
+Type A: upstream-able (`feat/*`). Type B: SMG-only (`internal/*`). States: `In smg`, `PR open`, `Merged upstream`, `Rejected upstream → SMG-only`, `Closed stale upstream`.
 
 Dropped: `feat/members-table-search` (2026-11-13). Upstream rewrote the members card with its own name and email search, so the 2026-11-13 sync takes upstream's version and [CapSoftware/Cap#3919](https://github.com/CapSoftware/Cap/pull/3919) was closed. The role and status filters and column sorting went with it.
 
@@ -78,6 +78,8 @@ Measured on 2026-11-19, two things keep it today:
 
 Revisit at each sync. Drop the fork when #3964 and #3963 are merged upstream (or no longer needed) and the official image is published often enough to rely on.
 
+**Update 2026-12-01:** none of our six open upstream PRs has had a maintainer review or comment since 2026-11-23, so we treat the fork as long-term and stop refreshing those branches every week. A branch gets `main` merged into it only when the maintainer engages with its PR or GitHub reports a conflict. If upstream closes one as stale, its change stays in `smg` and only its ledger state changes. On #3964: it stops mattering once every account without a linked Google login signs in with Google once while we run the fork (13 accounts on 2026-12-01). #3963 has no workaround.
+
 ## Scope
 
 Only the server side: `apps/web`, `apps/media-server` and shared `packages/*`. The desktop app, CLI and Chrome extension stay on the official builds.
@@ -90,7 +92,7 @@ Measured on 2026-11-06 from the last ~3,000 pull requests.
 - External pull requests since August 2026: 74% merged, median 24 hours to merge. In the web and self-hosting scope (`web`, `web-backend`, `media-server`, `loom`, `storage`): 85% merged, median 28 hours.
 - A new contributor's first pull request: 57% merged, median about 3.5 days.
 - Gates: a Greptile review must reach 5/5 before merge, and CI on a first-time contributor's pull request waits for maintainer approval.
-- Stale sweeps: pull requests that fall behind `main` are closed as stale after about a month ("reopen against current main"). This is how both pull requests for [#1993](https://github.com/CapSoftware/Cap/issues/1993) were closed.
+- Stale sweeps: pull requests that fall behind `main` are closed as stale after about a month ("reopen against current main"). This is how both pull requests for [#1993](https://github.com/CapSoftware/Cap/issues/1993) were closed. Since 2026-12-01 we accept that risk for our own pull requests (see "When we drop the fork").
 - Some issues carry bounties (`💎 Bounty`, `$30` to `$500` labels).
 
 What this means for us: send small pull requests, one concern each, with tests. Answer Greptile the same day, and rebase until merged. Main moves by hundreds of pull requests a month, so every patch we carry in `smg` costs rebase work. Carry as few as possible.
