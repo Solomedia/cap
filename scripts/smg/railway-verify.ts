@@ -187,6 +187,10 @@ while (Date.now() < deadline) {
 	const { deployments, watchPatterns } = await listDeployments();
 	const watched = touchesWatchPatterns(changed, watchPatterns);
 	const ci = await ciState();
+	// Railway also skips a commit when a newer push lands; never deploy one smg moved past.
+	const head = (await $`git ls-remote origin refs/heads/smg`.text()).split(
+		"\t",
+	)[0];
 	const step = nextStep({
 		deployment: latestForCommit(deployments, sha),
 		ci: ci.state,
@@ -194,6 +198,7 @@ while (Date.now() < deadline) {
 		msSinceCi: Date.now() - (ci.finishedAt ?? started),
 		graceMs: GRACE_MS,
 		alreadyTriggered: triggered,
+		isHead: head === sha,
 	});
 	if (step.reason !== lastReason) {
 		console.log(`${new Date().toISOString()} ${step.kind}: ${step.reason}`);

@@ -16,6 +16,7 @@ const base = {
 	msSinceCi: 10 * 60_000,
 	graceMs: 5 * 60_000,
 	alreadyTriggered: false,
+	isHead: true,
 };
 
 describe("touchesWatchPatterns", () => {
@@ -119,6 +120,14 @@ describe("nextStep", () => {
 	test("gives Railway a grace period after CI before deploying by hand", () => {
 		expect(nextStep({ ...base, msSinceCi: 60_000 }).kind).toBe("wait");
 		expect(nextStep(base).kind).toBe("deploy");
+	});
+
+	test("never deploys a commit smg has moved past", () => {
+		expect(
+			nextStep({ ...base, isHead: false, deployment: deployment("SKIPPED") })
+				.kind,
+		).toBe("healthcheck");
+		expect(nextStep({ ...base, isHead: false }).kind).toBe("healthcheck");
 	});
 
 	test("deploys by hand only once", () => {

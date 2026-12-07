@@ -65,7 +65,7 @@ export function latestForCommit(
 		.sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
 }
 
-export function nextStep(input: {
+type StepInput = {
 	deployment?: Deployment;
 	ci: CiState;
 	watched: boolean;
@@ -73,7 +73,23 @@ export function nextStep(input: {
 	msSinceCi: number;
 	graceMs: number;
 	alreadyTriggered: boolean;
-}): Step {
+	// Whether the commit is still the head of smg. Railway also skips a commit
+	// when a newer push arrives; deploying it then would roll production back.
+	isHead: boolean;
+};
+
+export function nextStep(input: StepInput): Step {
+	const step = decide(input);
+	if (step.kind === "deploy" && !input.isHead) {
+		return {
+			kind: "healthcheck",
+			reason: "smg moved past this commit, so the newer push deploys instead",
+		};
+	}
+	return step;
+}
+
+function decide(input: StepInput): Step {
 	const d = input.deployment;
 	if (d) {
 		if (d.status === "SUCCESS" || d.status === "REMOVED") {
