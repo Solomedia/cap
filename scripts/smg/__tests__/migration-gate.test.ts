@@ -16,7 +16,7 @@ describe("migrationGate", () => {
 		expect(gate.ok).toBe(false);
 		expect(gate.message).toContain("packages/database/migrations/0057_x.sql");
 		expect(gate.message).toContain("migrations-approved");
-		expect(gate.message).toContain("MySQL backup");
+		expect(gate.message).toContain("point-in-time recovery");
 	});
 
 	test("passes a PR with migrations once labeled migrations-approved", () => {

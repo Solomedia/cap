@@ -1,3 +1,5 @@
+import type { MigrationReview } from "./migration-sql.ts";
+
 export type MirrorAction = "push" | "up-to-date" | "diverged";
 
 const MIGRATIONS_PREFIX = "packages/database/migrations/";
@@ -6,6 +8,8 @@ export const LABELS = {
 	sync: "upstream-sync",
 	conflict: "upstream-conflict",
 	migrations: "has-migrations",
+	migrationsApproved: "migrations-approved",
+	needsHuman: "needs-human",
 } as const;
 
 export const DIVERGED_ISSUE_TITLE = "main diverged from upstream";
@@ -47,13 +51,21 @@ function branchDate(branch: string): string {
 	return `${match[1]}-${match[2]}-${match[3]}`;
 }
 
+export function syncMergeSubject(branch: string, prNumber: number): string {
+	return `Sync upstream ${branchDate(branch)} (#${prNumber})`;
+}
+
 export function buildSyncPr(input: {
 	branch: string;
 	commits: { sha: string; subject: string }[];
 	migrations: string[];
+	// Classification of the migration SQL; required when `migrations` is not empty.
+	migrationReview?: MigrationReview;
 }): { title: string; body: string; labels: string[]; autoMerge: boolean } {
 	const count = input.commits.length;
 	const hasSchemaChanges = input.migrations.length > 0;
+	// Fail closed: migrations without a review count as needing a human.
+	const additive = hasSchemaChanges && input.migrationReview?.additive === true;
 	const lines = [
 		`Merges ${count} upstream ${count === 1 ? "commit" : "commits"} from \`CapSoftware/Cap:main\` into \`smg\`.`,
 		"",
@@ -62,13 +74,29 @@ export function buildSyncPr(input: {
 		lines.push(
 			"## Database migrations",
 			"",
-			"This sync adds migrations. They run when Cap Web starts, and rolling back the image does not roll back the schema, so it does not auto-merge.",
+			"Migrations run when Cap Web starts, and rolling back a deployment does not roll back the schema. Railway's automatic MySQL backups and point-in-time recovery cover a bad migration.",
 			"",
 			...input.migrations.map((file) => `- \`${file}\``),
 			"",
-			"Read the migrations. Take a MySQL backup before merging, then merge by hand.",
-			"",
 		);
+		if (additive) {
+			lines.push(
+				`Every statement is additive (new tables, indexes, columns or constraints), so the sync bot added \`${LABELS.migrationsApproved}\` and this PR auto-merges when \`ci-ok\` passes:`,
+				"",
+				...(input.migrationReview?.statements ?? []).map((s) => `- ${s}`),
+				"",
+			);
+		} else {
+			lines.push(
+				`Not every statement is additive, so this PR is labeled \`${LABELS.needsHuman}\` and does not auto-merge. Read the SQL, add \`${LABELS.migrationsApproved}\` if it is safe, then merge by hand with a merge commit.`,
+				"",
+				...(input.migrationReview?.reasons.length
+					? input.migrationReview.reasons
+					: ["The migration SQL was not classified."]
+				).map((r) => `- ${r}`),
+				"",
+			);
+		}
 	}
 	lines.push(
 		"## Upstream commits",
@@ -80,12 +108,27 @@ export function buildSyncPr(input: {
 	if (count > MAX_LISTED_COMMITS) {
 		lines.push(`- …and ${count - MAX_LISTED_COMMITS} more`);
 	}
+	const labels: string[] = [LABELS.sync];
+	if (hasSchemaChanges) {
+		labels.push(
+			LABELS.migrations,
+			additive ? LABELS.migrationsApproved : LABELS.needsHuman,
+		);
+	}
 	return {
 		title: `Sync upstream ${branchDate(input.branch)} (${count} ${count === 1 ? "commit" : "commits"})`,
 		body: lines.join("\n"),
-		labels: hasSchemaChanges ? [LABELS.sync, LABELS.migrations] : [LABELS.sync],
-		autoMerge: !hasSchemaChanges,
+		labels,
+		autoMerge: !hasSchemaChanges || additive,
 	};
+}
+
+const RESOLVE_BRANCH = /git switch -c (sync\/upstream-\d{8}-\d{4}) /;
+
+// The branch an open conflict issue tells people to resolve on, so updating
+// the issue never moves someone who already started.
+export function conflictIssueBranch(body: string): string | undefined {
+	return body.match(RESOLVE_BRANCH)?.[1];
 }
 
 export function buildConflictIssue(input: {
@@ -101,7 +144,7 @@ export function buildConflictIssue(input: {
 	return {
 		title: `Upstream sync conflict (${branchDate(input.branch)})`,
 		body: [
-			"Merging `main` into `smg` conflicts. Daily syncs keep `main` current but open no sync PR until this issue is closed.",
+			"Merging `main` into `smg` conflicts. The weekly sync keeps `main` current and updates this issue, but opens no sync PR until it is closed.",
 			"",
 			"## Conflicting files and the `smg` commits that touched them",
 			"",
@@ -117,9 +160,9 @@ export function buildConflictIssue(input: {
 			`git push origin ${input.branch}`,
 			"```",
 			"",
-			"Open a PR into `smg`, merge it with a merge commit, then close this issue.",
+			"Open a PR into `smg` with `Closes #<this issue>` and merge it with a merge commit.",
 		].join("\n"),
-		labels: [LABELS.conflict],
+		labels: [LABELS.conflict, LABELS.needsHuman],
 	};
 }
 
@@ -139,6 +182,6 @@ export function buildDivergedIssue(input: { aheadCommits: string[] }): {
 			"",
 			"Move these commits to a `feat/*` or `internal/*` branch, reset `main` to upstream (needs an owner, since force pushes are blocked), and close this issue.",
 		].join("\n"),
-		labels: [LABELS.conflict],
+		labels: [LABELS.conflict, LABELS.needsHuman],
 	};
 }

@@ -1,0 +1,65 @@
+name: SMG Upstream watch
+
+# Weekly check of our pull requests on CapSoftware/Cap: human activity (bots
+# and dismissed vendor comments ignored), merge conflicts, merges and closes,
+# and the fork exit criteria (SMG.md, "When we drop the fork"). Opens or
+# updates an `upstream-watch` issue only when something changed.
+
+on:
+  schedule:
+    # Fridays 22:00 UTC (18:00 in Caracas), with the weekly sync.
+    - cron: "0 22 * * 5"
+  workflow_dispatch:
+    inputs:
+      since:
+        description: Report activity since this ISO date (defaults to the last successful run)
+        required: false
+        type: string
+      dry_run:
+        description: Only print the report
+        type: boolean
+        default: false
+
+concurrency:
+  group: smg-upstream-watch
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  watch:
+    name: watch
+    if: vars.SMG_BOT_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Create bot token
+        id: bot
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.SMG_BOT_APP_ID }}
+          private-key: ${{ secrets.SMG_BOT_PRIVATE_KEY }}
+          permission-contents: read
+          permission-issues: write
+          permission-actions: read
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: smg
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+
+      - name: Watch upstream PRs
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          REPO: ${{ github.repository }}
+          SINCE: ${{ inputs.since }}
+          DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: bun scripts/smg/upstream-watch.ts --repo "$REPO" ${SINCE:+--since "$SINCE"} $DRY_RUN

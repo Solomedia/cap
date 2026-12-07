@@ -1,0 +1,76 @@
+name: SMG Post-sync
+
+# Runs when a sync PR (sync/upstream-*) merges into smg: disables any workflow
+# upstream added, then checks that Railway deploys that exact commit of Cap Web
+# (Railway has missed the push of a sync merge three times) and that
+# /api/status answers 200.
+#
+# It triggers on the PR closing, not on the push to smg: Railway's Wait for CI
+# holds a commit until every workflow on its push finishes, so a push-triggered
+# job waiting for the deployment would wait for itself.
+
+on:
+  pull_request:
+    branches: [smg]
+    types: [closed]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Commit of smg to verify (defaults to the current head)
+        required: false
+        type: string
+
+concurrency:
+  group: smg-post-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: verify deploy
+    if: >-
+      vars.SMG_BOT_ENABLED == 'true' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.pull_request.merged == true &&
+        startsWith(github.event.pull_request.head.ref, 'sync/upstream-')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Create bot token
+        id: bot
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.SMG_BOT_APP_ID }}
+          private-key: ${{ secrets.SMG_BOT_PRIVATE_KEY }}
+          permission-contents: read
+          permission-actions: write
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: smg
+          fetch-depth: 0
+          token: ${{ steps.bot.outputs.token }}
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+
+      - name: Disable inherited workflows
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          REPO: ${{ github.repository }}
+        run: bun scripts/smg/disable-workflows.ts --repo "$REPO"
+
+      - name: Verify the Railway deploy
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.merge_commit_sha || inputs.sha || 'origin/smg' }}
+        run: bun scripts/smg/railway-verify.ts --repo "$REPO" --sha "$SHA"

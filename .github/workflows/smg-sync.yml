@@ -1,9 +1,19 @@
 name: SMG Sync
 
+# Weekly upstream sync (SMG.md, "Weekly sync"): fast-forwards main to
+# CapSoftware/Cap:main and opens the sync PR into smg. smg-post-sync.yml
+# verifies the Railway deploy once that PR merges.
+
 on:
   schedule:
-    - cron: "0 7 * * *"
+    # Fridays 22:00 UTC (18:00 in Caracas), after the work week.
+    - cron: "0 22 * * 5"
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only print what the sync would do
+        type: boolean
+        default: false
 
 concurrency:
   group: smg-sync
@@ -15,10 +25,14 @@ permissions:
 jobs:
   sync:
     name: sync
-    # Off until the "SMG Cap Bot" app exists. Meanwhile run the sync by hand
-    # weekly (see SMG.md, "Weekly sync"); set SMG_BOT_ENABLED=true to turn this on.
+    # Off until SMG_BOT_ENABLED=true. Meanwhile run the sync by hand (SMG.md, "Weekly sync").
     if: vars.SMG_BOT_ENABLED == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Writes go through the SMG Cap Bot token, so its pushes and PRs trigger SMG CI;
+    # the default GITHUB_TOKEN only reads.
+    permissions:
+      contents: read
     steps:
       - name: Create bot token
         id: bot
@@ -26,6 +40,13 @@ jobs:
         with:
           app-id: ${{ secrets.SMG_BOT_APP_ID }}
           private-key: ${{ secrets.SMG_BOT_PRIVATE_KEY }}
+          # Push main (upstream changes workflow files), open the sync PR and
+          # issues, arm auto-merge, and disable inherited workflows.
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+          permission-actions: write
+          permission-workflows: write
 
       - name: Checkout
         uses: actions/checkout@v4
@@ -46,6 +67,8 @@ jobs:
           bun-version: 1.4.4
 
       - name: Sync
-        run: bun scripts/smg/sync.ts --repo "${{ github.repository }}"
         env:
           GH_TOKEN: ${{ steps.bot.outputs.token }}
+          REPO: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: bun scripts/smg/sync.ts --repo "$REPO" $DRY_RUN

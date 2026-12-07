@@ -23,25 +23,37 @@ Flow for every improvement:
 4. Open the PR against `CapSoftware/Cap:main` from the same branch, following their conventions (Biome formatting, tests next to the change).
 5. Address review with new commits. Merge `main` into it only when the maintainer reviews or comments on the PR, or GitHub reports a conflict (decided 2026-12-01, see "When we drop the fork"). When upstream merges it, the next sync brings the same commits and our copy disappears with no extra work.
 
-## Weekly sync (manual, until the sync bot exists)
+## Weekly sync
 
-The scheduled `SMG Sync` workflow stays off until the "SMG Cap Bot" GitHub App is created and `SMG_BOT_ENABLED=true` is set. Until then, run the same script by hand once a week from a clone with `origin` = `Solomedia/cap` and `upstream` = `CapSoftware/Cap`:
+The "SMG Cap Bot" GitHub App runs it every Friday at 22:00 UTC (18:00 in Caracas), while the repository variable `SMG_BOT_ENABLED` is `true`. Three workflows, all under that switch:
+
+- **`SMG Sync`** (`smg-sync.yml`) fast-forwards `main` to `CapSoftware/Cap:main`, turns off any new upstream workflow and opens the sync PR into `smg`:
+  - No new upstream commits: it exits green and writes nothing.
+  - No migrations: auto-merge (merge commit) arms and the PR merges when `ci-ok` passes.
+  - Migrations: `scripts/smg/lib/migration-sql.ts` reads the SQL. When every statement only adds schema (`CREATE TABLE`, `CREATE INDEX`, `ADD` of a column, index or constraint) and no existing migration changed, the bot adds `migrations-approved` and arms auto-merge. Anything else (`DROP`, `TRUNCATE`, `MODIFY`, `RENAME`, data changes, a new backfill script, an edited migration) gets `needs-human` and waits for a person.
+  - Merge conflict: it opens an `upstream-conflict` + `needs-human` issue, or updates the open one, and opens no PR until it is closed.
+- **`SMG Post-sync`** (`smg-post-sync.yml`) runs when a sync PR merges. It disables inherited workflows again and checks that Railway deploys that exact commit of Cap Web: when SMG CI passed on the push and Railway started no deployment, it deploys the commit with `serviceInstanceDeployV2`. Then it checks that `https://cap.solomediagroup.com/api/status` returns 200. A merge that touches nothing Railway watches is skipped by Railway on purpose and is not redeployed.
+- **`SMG Upstream watch`** (`smg-upstream-watch.yml`) looks at our pull requests on `CapSoftware/Cap`: human comments, reviews and commits (bots and the dismissed `kim-ip2location` comment on #4158 are ignored), `CONFLICTING` branches, merges and closes, and the exit criteria in "When we drop the fork". It opens or updates an `upstream-watch` issue only when something changed.
+
+Each run's summary page says what it did. Run any of them by hand from the Actions tab or with `gh workflow run <file> --repo Solomedia/cap`; `smg-sync.yml` and `smg-upstream-watch.yml` take a `dry_run` input.
+
+To pause the bot, set `SMG_BOT_ENABLED` to `false`, then run the same script by hand from a clone with `origin` = `Solomedia/cap` and `upstream` = `CapSoftware/Cap`:
 
 ```bash
 GH_TOKEN=$(gh auth token) bun scripts/smg/sync.ts --repo Solomedia/cap --dry-run
 GH_TOKEN=$(gh auth token) bun scripts/smg/sync.ts --repo Solomedia/cap
 ```
 
-The first command only prints what would happen. The second one fast-forwards `main`, turns off any new upstream workflow, and opens the sync PR into `smg` (auto-merge on green CI, or held when it brings migrations). It uses a temporary worktree, so your checkout and branch are not touched. `scripts/smg/sync.ts` exists only on `smg`, so run it from a checkout or worktree of `smg`.
+The first command only prints what would happen. It uses a temporary worktree, so your checkout and branch are not touched. `scripts/smg/sync.ts` exists only on `smg`, so run it from a checkout or worktree of `smg`.
 
-When the merge into `smg` conflicts, the script opens an `upstream-conflict` issue instead of a PR. Resolve it on the `sync/upstream-*` branch the issue names, open the PR into `smg` with `Closes #<issue>`, and merge it with a merge commit. A new upstream workflow is only disabled once GitHub has registered it; if one runs on the fork, disable it with `gh workflow disable <file> --repo Solomedia/cap`.
+To resolve a conflict, work on the `sync/upstream-*` branch the issue names, open the PR into `smg` with `Closes #<issue>`, and merge it with a merge commit. A new upstream workflow is only disabled once GitHub has registered it; if one runs on the fork, disable it with `gh workflow disable <file> --repo Solomedia/cap`.
 
 ## Deploys and Railway config
 
 Cap Web's Railway settings live in [`.railway/railway.ts`](.railway/railway.ts) as Railway Infrastructure as Code (not the deprecated `railway.json`). It is a partial that owns only Cap Web; MySQL, Cap Media Server, Cap Loom Importer and `cap-admin-library-sync` stay in the dashboard. Variables and secrets are not in the file: they stay in Railway.
 
 - **Config changes** go through a PR that touches `.railway/`. `SMG Railway plan` comments the plan on the PR; merging applies that exact plan (`SMG Railway apply`). Preview locally with `railway config plan` from a linked checkout.
-- **Code changes** deploy when they reach `smg`. Railway builds `smg/web.Dockerfile` from `smg` and waits for the `SMG CI` run on that push ("Wait for CI"): if it fails, that commit is not deployed. Railway has twice started no deployment at all for a sync merge (2026-11-13 and 2026-11-19), so after merging a sync, check that a Cap Web deployment shows up. If none does, deploy the commit with the GraphQL mutation `serviceInstanceDeployV2(serviceId, environmentId, commitSha)`, passing the full 40-character SHA.
+- **Code changes** deploy when they reach `smg`. Railway builds `smg/web.Dockerfile` from `smg` and waits for the `SMG CI` run on that push ("Wait for CI"): if it fails, that commit is not deployed. Railway has started no deployment at all for a sync merge three times (2026-11-13, 2026-11-19 and 2026-12-01). `SMG Post-sync` now checks every merged sync and deploys the commit itself with the GraphQL mutation `serviceInstanceDeployV2(serviceId, environmentId, commitSha)` when Railway missed it. For any other merge, check by hand that a Cap Web deployment shows up, or run `smg-post-sync.yml` with the commit.
 - **`smg/web.Dockerfile`** is `apps/web/Dockerfile` without the `# syntax=` line (Railway rejects external Dockerfile frontends) and with the cache mount ids Railway requires (`s/<service id>-<path>`); we don't patch upstream's file. When a sync changes upstream's Dockerfile, the `scripts` check fails until you run `bun scripts/smg/railway-dockerfile.ts --write` on the sync branch and commit the result.
 - **View locations** come from DB-IP City Lite (free, CC BY 4.0, attribution: "IP Geolocation by [DB-IP](https://db-ip.com)"). The generator adds a `geoip` stage to `smg/web.Dockerfile` that downloads the current month's file on every build and sets `CAP_GEOIP_DATABASE_PATH` (read by `feat/self-hosted-geoip`). A failed download doesn't fail the build; views just have no country or city until the next deploy, and the build log says so.
 - **Migrations** run when Cap Web starts, and a rollback doesn't undo them. That is why a PR that adds one needs the `migrations-approved` label, given after reading the migration SQL. MySQL has Railway's automatic backups and point-in-time recovery, so no manual dump is taken first; if a migration goes wrong, restore from those.
@@ -125,7 +137,8 @@ Related upstream threads worth following:
 
 Phase 0 (sync and CI) is live since 2026-11-08: [smg/plans/2026-11-08-fork-workflow-phase-0.md](smg/plans/2026-11-08-fork-workflow-phase-0.md). `smg` is the default branch, the rulesets are active (`ci-ok` is the required check on `smg`; `feat/*` branches can't be deleted), the `production` environment only accepts `smg`, and every inherited workflow is disabled. On 2026-11-09 the GHCR image pipeline was replaced by Railway building from GitHub, with its config in `.railway/railway.ts`. Cap Web runs our `smg` build since that day ([#7](https://github.com/Solomedia/cap/pull/7), [#8](https://github.com/Solomedia/cap/pull/8)); migration `0052_directory_sync` ran on that first deploy, after a MySQL backup. To go back to the official image, redeploy deployment `b11bf293` from the Railway dashboard (official `cap-web@sha256:e2dbc1e8…`).
 
+The sync bot was set up on 2026-12-07: the "SMG Cap Bot" GitHub App (installed only on `Solomedia/cap`, a bypass actor on the default-branch and agent-branch rulesets but not on the `smg` ruleset, so `ci-ok` still gates every merge), its `SMG_BOT_APP_ID` and `SMG_BOT_PRIVATE_KEY` secrets, and the weekly workflows in "Weekly sync". `SMG_BOT_ENABLED=true` turns it on.
+
 Left to do:
 
-- **Sync bot.** Create the GitHub App, store `SMG_BOT_APP_ID` and `SMG_BOT_PRIVATE_KEY`, then set `SMG_BOT_ENABLED=true`. Until then the sync runs by hand (see "Weekly sync").
 - **AI.** The Loom import finished on 2026-11-09 (25,465 imported, 203 failed). Add the AI variables to Cap Web in Railway.

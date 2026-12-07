@@ -3,10 +3,12 @@ import {
 	buildConflictIssue,
 	buildDivergedIssue,
 	buildSyncPr,
+	conflictIssueBranch,
 	hasMigrations,
 	mirrorAction,
 	shouldOpenSyncPr,
 	syncBranchName,
+	syncMergeSubject,
 } from "../lib/sync.ts";
 
 describe("mirrorAction", () => {
@@ -108,17 +110,62 @@ describe("buildSyncPr", () => {
 		for (const c of commits) expect(pr.body).toContain(`${c.sha} ${c.subject}`);
 	});
 
-	test("holds a sync with migrations for a human", () => {
+	test("holds a sync with unclassified migrations for a human", () => {
 		const pr = buildSyncPr({
 			branch: "sync/upstream-20261108-0700",
 			commits,
 			migrations: ["packages/database/migrations/0057_x.sql"],
 		});
-		expect(pr.labels).toContain("has-migrations");
-		expect(pr.labels).toContain("upstream-sync");
+		expect(pr.labels).toEqual([
+			"upstream-sync",
+			"has-migrations",
+			"needs-human",
+		]);
 		expect(pr.autoMerge).toBe(false);
 		expect(pr.body).toContain("packages/database/migrations/0057_x.sql");
-		expect(pr.body).toContain("Take a MySQL backup before merging");
+		expect(pr.body).toContain("not classified");
+	});
+
+	test("approves and auto-merges a sync whose migrations are all additive", () => {
+		const pr = buildSyncPr({
+			branch: "sync/upstream-20261108-0700",
+			commits,
+			migrations: ["packages/database/migrations/0057_x.sql"],
+			migrationReview: {
+				additive: true,
+				reasons: [],
+				statements: [
+					"`packages/database/migrations/0057_x.sql`: `CREATE TABLE `a` (`",
+				],
+			},
+		});
+		expect(pr.labels).toEqual([
+			"upstream-sync",
+			"has-migrations",
+			"migrations-approved",
+		]);
+		expect(pr.autoMerge).toBe(true);
+		expect(pr.body).toContain("Every statement is additive");
+		expect(pr.body).toContain("CREATE TABLE");
+	});
+
+	test("holds a sync with a destructive migration and says why", () => {
+		const pr = buildSyncPr({
+			branch: "sync/upstream-20261108-0700",
+			commits,
+			migrations: ["packages/database/migrations/0057_x.sql"],
+			migrationReview: {
+				additive: false,
+				reasons: [
+					"`0057_x.sql`: `DROP TABLE `a`` is not on the additive allowlist",
+				],
+				statements: [],
+			},
+		});
+		expect(pr.labels).toContain("needs-human");
+		expect(pr.labels).not.toContain("migrations-approved");
+		expect(pr.autoMerge).toBe(false);
+		expect(pr.body).toContain("DROP TABLE");
 	});
 });
 
@@ -152,13 +199,26 @@ describe("buildConflictIssue", () => {
 				{ file: "apps/web/b.ts", smgCommits: [] },
 			],
 		});
-		expect(issue.labels).toEqual(["upstream-conflict"]);
+		expect(issue.labels).toEqual(["upstream-conflict", "needs-human"]);
 		expect(issue.body).toContain("apps/web/a.ts");
 		expect(issue.body).toContain("d1 Merge feat/a");
 		expect(issue.body).toContain("d2 Merge feat/b");
 		expect(issue.body).toContain("apps/web/b.ts");
 		expect(issue.body).toContain("git merge origin/main");
 		expect(issue.body).toContain("sync/upstream-20261108-0700");
+		expect(conflictIssueBranch(issue.body)).toBe("sync/upstream-20261108-0700");
+	});
+
+	test("finds no branch in an unrelated body", () => {
+		expect(conflictIssueBranch("nothing here")).toBeUndefined();
+	});
+});
+
+describe("syncMergeSubject", () => {
+	test("matches the subject used for past sync merges", () => {
+		expect(syncMergeSubject("sync/upstream-20261207-2200", 36)).toBe(
+			"Sync upstream 2026-12-07 (#36)",
+		);
 	});
 });
 
@@ -166,7 +226,7 @@ describe("buildDivergedIssue", () => {
 	test("names the mirror problem and lists the extra commits", () => {
 		const issue = buildDivergedIssue({ aheadCommits: ["e1 stray commit"] });
 		expect(issue.title).toBe("main diverged from upstream");
-		expect(issue.labels).toEqual(["upstream-conflict"]);
+		expect(issue.labels).toEqual(["upstream-conflict", "needs-human"]);
 		expect(issue.body).toContain("e1 stray commit");
 	});
 });

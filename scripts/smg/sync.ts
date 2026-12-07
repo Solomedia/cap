@@ -1,19 +1,22 @@
-import { mkdtemp } from "node:fs/promises";
+import { appendFile, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { $ } from "bun";
 import { disableInheritedWorkflows } from "./disable-workflows.ts";
+import { type MigrationChange, reviewMigrations } from "./lib/migration-sql.ts";
 import {
 	buildConflictIssue,
 	buildDivergedIssue,
 	buildSyncPr,
+	conflictIssueBranch,
 	DIVERGED_ISSUE_TITLE,
 	hasMigrations,
 	LABELS,
 	mirrorAction,
 	shouldOpenSyncPr,
 	syncBranchName,
+	syncMergeSubject,
 } from "./lib/sync.ts";
 
 const { values } = parseArgs({
@@ -39,31 +42,45 @@ async function act(description: string, run: () => Promise<unknown>) {
 	await run();
 }
 
+// In Actions, the outcome also goes to the run's summary page.
+async function summary(line: string) {
+	console.log(line);
+	const file = process.env.GITHUB_STEP_SUMMARY;
+	if (file) await appendFile(file, `${line}\n\n`);
+}
+
 const lines = (text: string) => text.split("\n").filter(Boolean);
 const sha = async (ref: string) =>
 	(await $`git rev-parse ${ref}`.text()).trim();
+
+let labelsReady = false;
+async function ensureLabels() {
+	if (labelsReady || dryRun) return;
+	const colors: Record<string, string> = {
+		[LABELS.sync]: "0e8a16",
+		[LABELS.conflict]: "d93f0b",
+		[LABELS.migrations]: "fbca04",
+		[LABELS.migrationsApproved]: "0e8a16",
+		[LABELS.needsHuman]: "b60205",
+	};
+	for (const [name, color] of Object.entries(colors)) {
+		await $`gh label create ${name} --repo ${repo} --color ${color} --force`.quiet();
+	}
+	labelsReady = true;
+}
 
 async function openIssue(issue: {
 	title: string;
 	body: string;
 	labels: string[];
 }) {
-	await act(
-		`open issue "${issue.title}"`,
-		() =>
-			$`gh issue create --repo ${repo} --title ${issue.title} --body ${issue.body} --label ${issue.labels.join(",")}`,
-	);
-}
-
-async function ensureLabels() {
-	const colors: Record<string, string> = {
-		[LABELS.sync]: "0e8a16",
-		[LABELS.conflict]: "d93f0b",
-		[LABELS.migrations]: "fbca04",
-	};
-	for (const [name, color] of Object.entries(colors)) {
-		await $`gh label create ${name} --repo ${repo} --color ${color} --force`.quiet();
-	}
+	await act(`open issue "${issue.title}"`, async () => {
+		await ensureLabels();
+		const url = (
+			await $`gh issue create --repo ${repo} --title ${issue.title} --body ${issue.body} --label ${issue.labels.join(",")}`.text()
+		).trim();
+		await summary(`Opened ${url}`);
+	});
 }
 
 // Conflicts and a diverged main are reported as issues; forks start with issues off.
@@ -83,12 +100,11 @@ if (!hasIssuesEnabled) {
 		`[dry-run] issues are disabled on ${repo}; a real run needs: ${fix}`,
 	);
 }
+type Issue = { number: number; title: string; body: string };
 const listIssues = async (args: string[]) =>
 	hasIssuesEnabled
-		? ((await $`gh issue list --repo ${repo} --state open ${args} --json number`.json()) as unknown[])
+		? ((await $`gh issue list --repo ${repo} --state open ${args} --json number,title,body`.json()) as Issue[])
 		: [];
-
-await act("create or update the sync labels", ensureLabels);
 
 // 1. Keep main an exact mirror. A plain push can only fast-forward.
 await $`git fetch origin main smg`.quiet();
@@ -114,16 +130,31 @@ if (action === "diverged") {
 		);
 		await openIssue(buildDivergedIssue({ aheadCommits }));
 	}
-	console.log("main diverged from upstream; stopping without touching smg");
+	await summary(
+		"`main` diverged from upstream; stopped without touching `smg`.",
+	);
 	process.exit(0);
 }
+
+// Nothing new upstream and smg already has main: exit green without writing anything.
+const smgBehind = async (ref: string) =>
+	Number((await $`git rev-list --count ${`origin/smg..${ref}`}`.text()).trim());
+if (action === "up-to-date" && (await smgBehind("origin/main")) === 0) {
+	await summary(
+		`No new upstream commits; \`main\` and \`smg\` are current at ${upstreamMain.slice(0, 7)}.`,
+	);
+	process.exit(0);
+}
+
 const addedWorkflows = lines(
 	await $`git diff --name-only --diff-filter=A origin/main upstream/main -- .github/workflows/`.text(),
 );
 if (action === "push") {
 	await act(`fast-forward main to ${upstreamMain.slice(0, 7)}`, async () => {
 		await $`git push origin upstream/main:refs/heads/main`;
-		console.log(`main fast-forwarded to ${upstreamMain.slice(0, 7)}`);
+		await summary(
+			`Fast-forwarded \`main\` ${originMain.slice(0, 7)}..${upstreamMain.slice(0, 7)}.`,
+		);
 	});
 }
 
@@ -137,35 +168,32 @@ await disableInheritedWorkflows({
 // 3. Anything for smg to take? In a dry run main was not pushed, so compare with upstream.
 if (!dryRun) await $`git fetch origin main`.quiet();
 const mainRef = dryRun && action === "push" ? "upstream/main" : "origin/main";
-const behind = Number(
-	(await $`git rev-list --count ${`origin/smg..${mainRef}`}`.text()).trim(),
-);
-if (behind === 0) {
-	console.log("smg already contains main");
+if ((await smgBehind(mainRef)) === 0) {
+	await summary("`smg` already contains `main`.");
 	process.exit(0);
 }
 
-// 4. One sync at a time: an open sync PR (pending, red or held for migrations)
-// or an open conflict issue blocks the next one.
-const conflictIssues = await listIssues(["--label", LABELS.conflict]);
+// 4. One sync PR at a time: an open one (pending, red or held for a human) blocks the next.
 const syncPrs = (
-	(await $`gh pr list --repo ${repo} --state open --base smg --json headRefName`.json()) as {
+	(await $`gh pr list --repo ${repo} --state open --base smg --json number,headRefName`.json()) as {
+		number: number;
 		headRefName: string;
 	}[]
 ).filter((pr) => pr.headRefName.startsWith("sync/upstream-"));
-if (
-	!shouldOpenSyncPr({
-		openConflictIssues: conflictIssues.length,
-		openSyncPrs: syncPrs.length,
-	})
-) {
-	console.log(
-		`waiting: ${conflictIssues.length} open conflict issue(s), ${syncPrs.length} open sync PR(s)`,
+if (syncPrs.length > 0) {
+	await summary(
+		`Waiting: sync PR ${syncPrs.map((pr) => `#${pr.number}`).join(", ")} is still open.`,
 	);
 	process.exit(0);
 }
 
-const branch = syncBranchName(new Date());
+const openConflict = (await listIssues(["--label", LABELS.conflict])).find(
+	(issue) => issue.title !== DIVERGED_ISSUE_TITLE,
+);
+// An open conflict issue keeps its branch, so whoever is resolving it is not moved.
+const branch =
+	(openConflict && conflictIssueBranch(openConflict.body)) ??
+	syncBranchName(new Date());
 
 // 5. Trial merge in a throwaway worktree, so a local run never touches your checkout.
 const worktree = await mkdtemp(join(tmpdir(), "smg-sync-"));
@@ -187,14 +215,54 @@ if (trial.exitCode !== 0 || conflicted.length > 0) {
 		);
 		conflicts.push({ file, smgCommits });
 	}
-	await openIssue(buildConflictIssue({ branch, conflicts }));
-	console.log(
-		`conflict in ${conflicted.length} file(s); ${dryRun ? "a real run opens" : "opened"} an issue`,
+	const issue = buildConflictIssue({ branch, conflicts });
+	if (!openConflict) {
+		await openIssue(issue);
+	} else if (openConflict.body.trim() !== issue.body.trim()) {
+		await act(`update issue #${openConflict.number}`, async () => {
+			await ensureLabels();
+			await $`gh issue edit ${openConflict.number} --repo ${repo} --body ${issue.body} --add-label ${issue.labels.join(",")}`.quiet();
+			await summary(`Updated conflict issue #${openConflict.number}.`);
+		});
+	} else {
+		await summary(
+			`Conflict issue #${openConflict.number} is open and already current.`,
+		);
+	}
+	await summary(`Merge conflict in ${conflicted.length} file(s).`);
+	process.exit(0);
+}
+if (
+	!shouldOpenSyncPr({
+		openConflictIssues: openConflict ? 1 : 0,
+		openSyncPrs: syncPrs.length,
+	})
+) {
+	await summary(
+		`\`main\` now merges cleanly, but conflict issue #${openConflict?.number} is open; close it to resume syncs.`,
 	);
 	process.exit(0);
 }
 
-// 6. Let GitHub write (and sign) the merge commit on a fresh branch.
+// 6. Classify the migrations this sync brings (fail closed).
+const migrations = hasMigrations(
+	lines(await $`git diff --name-only ${`origin/smg...${mainRef}`}`.text()),
+);
+const migrationChanges: MigrationChange[] = [];
+for (const line of lines(
+	await $`git diff --name-status --no-renames ${`origin/smg...${mainRef}`} -- packages/database/migrations/`.text(),
+)) {
+	const [status, path] = line.split("\t");
+	const read = await $`git show ${`${mainRef}:${path}`}`.nothrow().quiet();
+	migrationChanges.push({
+		path,
+		status,
+		sql: read.exitCode === 0 && path.endsWith(".sql") ? read.text() : undefined,
+	});
+}
+const migrationReview = reviewMigrations(migrationChanges);
+
+// 7. Let GitHub write (and sign) the merge commit on a fresh branch.
 const smgSha = await sha("origin/smg");
 const date = branch
 	.match(/(\d{4})(\d{2})(\d{2})/)
@@ -205,35 +273,41 @@ await act(`create ${branch} and merge main into it`, async () => {
 	await $`gh api -X POST repos/${repo}/merges -f base=${branch} -f head=main -f commit_message=${`Merge upstream main into smg (${date})`}`.quiet();
 });
 
-// 7. Open the PR; auto-merge unless it carries migrations.
-const migrations = hasMigrations(
-	lines(await $`git diff --name-only ${`origin/smg...${mainRef}`}`.text()),
-);
+// 8. Open the PR with its labels (the CI migration gate reads them), then arm auto-merge.
 const commits = lines(
 	await $`git log --no-merges --format=${"%h%x09%s"} ${`origin/smg..${mainRef}`}`.text(),
 ).map((line) => {
 	const [commitSha, ...subject] = line.split("\t");
 	return { sha: commitSha, subject: subject.join("\t") };
 });
-const pr = buildSyncPr({ branch, commits, migrations });
+const pr = buildSyncPr({ branch, commits, migrations, migrationReview });
+const autoMergeNote = pr.autoMerge
+	? "yes"
+	: `no (${LABELS.needsHuman}: migrations need a human)`;
 if (dryRun) {
 	console.log(
 		`[dry-run] would open PR "${pr.title}" with labels ${pr.labels.join(", ")}`,
 	);
-	console.log(
-		`[dry-run] auto-merge: ${pr.autoMerge ? "yes" : "no (migrations)"}`,
-	);
-	if (migrations.length > 0)
+	console.log(`[dry-run] auto-merge: ${autoMergeNote}`);
+	if (migrations.length > 0) {
 		console.log(`[dry-run] migrations:\n${migrations.join("\n")}`);
+		for (const s of migrationReview.statements) console.log(`  additive: ${s}`);
+		for (const r of migrationReview.reasons)
+			console.log(`  needs a human: ${r}`);
+	}
 	process.exit(0);
 }
+await ensureLabels();
 const url = (
 	await $`gh pr create --repo ${repo} --base smg --head ${branch} --title ${pr.title} --body ${pr.body} --label ${pr.labels.join(",")}`.text()
 ).trim();
-console.log(`opened ${url}`);
+await summary(
+	`Opened ${url} (${commits.length} commits, auto-merge: ${autoMergeNote}).`,
+);
 if (pr.autoMerge) {
-	await $`gh pr merge ${url} --repo ${repo} --auto --merge`;
-	console.log("auto-merge armed");
+	const prNumber = Number(url.split("/").pop());
+	await $`gh pr merge ${url} --repo ${repo} --auto --merge --subject ${syncMergeSubject(branch, prNumber)}`;
+	await summary("Auto-merge armed: it merges when `ci-ok` passes.");
 }
 
 // The PR itself can start pull_request runs of upstream workflows; cancel them.
