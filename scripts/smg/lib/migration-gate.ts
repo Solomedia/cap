@@ -1,6 +1,6 @@
-import { hasMigrations } from "./sync.ts";
+import { hasMigrations, LABELS } from "./sync.ts";
 
-export const MIGRATIONS_APPROVED_LABEL = "migrations-approved";
+export const MIGRATIONS_APPROVED_LABEL = LABELS.migrationsApproved;
 
 // Migrations run on server start and an image rollback does not undo them, so
 // any PR into smg that brings migrations (sync, feat/* or a conflict fix) waits for a human.
@@ -25,7 +25,7 @@ export function migrationGate(input: {
 		message: [
 			"This PR brings database migrations into smg:",
 			...migrations.map((file) => `- ${file}`),
-			`Read them, take a MySQL backup, then add the \`${MIGRATIONS_APPROVED_LABEL}\` label to unblock this check.`,
+			`Read them (Railway's MySQL backups and point-in-time recovery cover a bad one), then add the \`${MIGRATIONS_APPROVED_LABEL}\` label to unblock this check.`,
 		].join("\n"),
 	};
 }
