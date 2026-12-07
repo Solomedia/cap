@@ -1098,10 +1098,13 @@ pub fn heal_main_window_style(cx: &mut App) {
 
 /// The main window floats above normal windows, so a meeting window opened
 /// from it would sit underneath: put the main window away first, the way
-/// Settings does.
+/// Settings does, inputs included. Linux keeps them for now.
 pub fn hide_main_for_meeting_window(cx: &mut App) {
     if cx.has_global::<AppWindows>() {
+        #[cfg(target_os = "linux")]
         cx.defer(hide_main_window);
+        #[cfg(not(target_os = "linux"))]
+        cx.defer(hide_main_and_park_camera_preview);
     }
 }
 
@@ -1392,6 +1395,10 @@ pub fn open_settings(page: Page, cx: &mut App) {
         let native = handle
             .update(cx, |view, window, cx| {
                 view.set_page(page, window, cx);
+                // `show_native` has nothing to show on Linux: bring the
+                // window forward through the window manager instead.
+                #[cfg(target_os = "linux")]
+                window.activate_window();
                 platform::native_window(window)
             })
             .ok()
@@ -1552,7 +1559,13 @@ pub fn open_onboarding(cx: &mut App) {
     }
     if let Some(handle) = cx.global::<AppWindows>().onboarding {
         let native = handle
-            .update(cx, |_, window, _| platform::native_window(window))
+            .update(cx, |_, window, _| {
+                // `show_native` has nothing to show on Linux: bring the
+                // window forward through the window manager instead.
+                #[cfg(target_os = "linux")]
+                window.activate_window();
+                platform::native_window(window)
+            })
             .ok()
             .flatten();
         cx.spawn(async move |_| {
@@ -1769,6 +1782,10 @@ pub fn open_mode_select(cx: &mut App) -> bool {
         let native = handle
             .update(cx, |view, window, cx| {
                 view.set_mode(mode, cx);
+                // `show_native` has nothing to show on Linux: bring the
+                // window forward through the window manager instead.
+                #[cfg(target_os = "linux")]
+                window.activate_window();
                 platform::native_window(window)
             })
             .ok()
@@ -1893,7 +1910,13 @@ pub fn open_teleprompter(cx: &mut App) {
     }
     if let Some(handle) = cx.global::<AppWindows>().teleprompter {
         let native = handle
-            .update(cx, |_, window, _| platform::native_window(window))
+            .update(cx, |_, window, _| {
+                // `show_native` has nothing to show on Linux: bring the
+                // window forward through the window manager instead.
+                #[cfg(target_os = "linux")]
+                window.activate_window();
+                platform::native_window(window)
+            })
             .ok()
             .flatten();
         cx.spawn(async move |_| {
@@ -1995,6 +2018,27 @@ pub fn open_teleprompter(cx: &mut App) {
     let Some((native, alpha)) = opened else {
         return;
     };
+    // The opacity effect's first run on X11, once the window manager has
+    // taken the window: a property set before then does not survive it.
+    #[cfg(target_os = "linux")]
+    cx.spawn(async move |cx| {
+        for _ in 0..30 {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(100))
+                .await;
+            // Read the setting on every try, so a slider change made while
+            // this waits for the frame is not undone.
+            let framed = handle
+                .update(cx, |view, window, _| {
+                    teleprompter_window::set_x11_opacity(window, view.window_alpha())
+                })
+                .unwrap_or(true);
+            if framed {
+                break;
+            }
+        }
+    })
+    .detach();
 
     cx.spawn(async move |cx| {
         if let Some(native) = &native {
@@ -7525,7 +7569,18 @@ fn hide_editor_window(project_path: &Path, cx: &mut App) {
         return;
     };
     let native = handle
-        .update(cx, |_, window, _| platform::native_window(window))
+        .update(cx, |_, window, _| {
+            // X11 has no native handle here: the window is unmapped, as the
+            // main window is, so it stays out of the recording.
+            #[cfg(target_os = "linux")]
+            if !cap_recording::screenshot::uses_wayland_portal() {
+                match platform::set_x11_window_visible(window, false) {
+                    Ok(()) => tracing::info!("editor window hidden for picker"),
+                    Err(error) => tracing::warn!(%error, "could not hide the X11 editor window"),
+                }
+            }
+            platform::native_window(window)
+        })
         .ok()
         .flatten();
     cx.spawn(async move |cx| {
@@ -7547,7 +7602,14 @@ fn reveal_editor_window(project_path: &Path, cx: &mut App) {
         return;
     };
     let native = handle
-        .update(cx, |_, window, _| platform::native_window(window))
+        .update(cx, |_, window, _| {
+            // Mapping a window already on screen changes nothing.
+            #[cfg(target_os = "linux")]
+            if let Err(error) = platform::set_x11_window_visible(window, true) {
+                tracing::warn!(%error, "could not show the X11 editor window");
+            }
+            platform::native_window(window)
+        })
         .ok()
         .flatten();
     cx.spawn(async move |cx| {
@@ -8066,6 +8128,7 @@ pub fn screenshot_finished(
 
     crate::recordings_overlay::screenshot_captured((!rule_deletes).then_some(png.as_path()), cx);
     crate::tray::refresh_previous(cx);
+    crate::library_window::refresh(cx);
     if let Some(settings) = cx.global::<AppWindows>().settings {
         settings
             .update(cx, |view, window, cx| view.refresh_screenshots(window, cx))
@@ -8333,6 +8396,7 @@ pub(crate) fn finish_library_screenshot_delete(key: Option<PathBuf>, cx: &gpui::
 
 pub fn refresh_screenshot_surfaces(cx: &mut App) {
     crate::tray::refresh_previous(cx);
+    crate::library_window::refresh(cx);
     if let Some(settings) = cx.global::<AppWindows>().settings {
         settings
             .update(cx, |view, window, cx| view.refresh_screenshots(window, cx))
@@ -8399,6 +8463,7 @@ pub fn screenshot_editor_closed(bundle: &Path, cx: &mut App) {
 }
 
 pub fn refresh_library_after_delete(cx: &mut App) {
+    crate::library_window::refresh(cx);
     let main = cx.global::<AppWindows>().main;
     let settings = cx.global::<AppWindows>().settings;
     main.update(cx, |view, window, cx| view.refresh_open_library(window, cx))
@@ -8789,6 +8854,54 @@ mod tests {
             assert!(cx.global::<AppWindows>().camera.is_none());
             assert!(cx.global::<AppWindows>().camera_preview_hidden);
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn a_meeting_window_keeps_the_main_window_inputs_on_linux(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(test_app_windows(Vec::new()));
+            crate::session::RecordingSession::init(cx);
+            crate::feeds::Feeds::init(cx);
+            hide_main_for_meeting_window(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(cx.global::<AppWindows>().main_hidden_by_app);
+            assert!(
+                !crate::feeds::Feeds::global(cx)
+                    .read(cx)
+                    .mic_input_released()
+            );
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn parking_the_main_window_releases_its_inputs_only_when_idle(cx: &mut gpui::TestAppContext) {
+        for recording in [false, true] {
+            cx.update(|cx| {
+                cx.set_global(test_app_windows(Vec::new()));
+                let session = crate::session::RecordingSession::init(cx);
+                if recording {
+                    session.update(cx, |session, _| {
+                        session.phase = Phase::Recording { paused: false };
+                    });
+                }
+                crate::feeds::Feeds::init(cx);
+                hide_main_and_park_camera_preview(cx);
+            });
+            cx.run_until_parked();
+            cx.update(|cx| {
+                assert!(cx.global::<AppWindows>().main_hidden_by_app);
+                assert_eq!(
+                    crate::feeds::Feeds::global(cx)
+                        .read(cx)
+                        .mic_input_released(),
+                    !recording
+                );
+            });
+        }
     }
 
     /// A start held for its shortcut already carries the picture, so the
