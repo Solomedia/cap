@@ -704,6 +704,7 @@ const NormalLogin = ({
 	passkeyLoading: boolean;
 	handlePasskeySignIn: () => void;
 }) => {
+	const next = useSearchParams()?.get("next");
 	const publicEnv = usePublicEnv();
 	const emailInputId = useId();
 
@@ -754,7 +755,7 @@ const NormalLogin = ({
 			>
 				Don't have an account?{" "}
 				<Link
-					href="/signup"
+					href={next ? `/signup?next=${encodeURIComponent(next)}` : "/signup"}
 					className="text-xs font-semibold text-blue-9 hover:text-blue-8"
 				>
 					Sign up here

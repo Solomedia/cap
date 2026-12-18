@@ -1191,6 +1191,7 @@ impl ActorBuilder {
                 cursor_mode: self.cursor_mode,
                 capture_system_audio: self.system_audio,
                 mic_feed: self.mic_feed,
+                stereo_mic: false,
                 camera_feed: self.camera_feed,
                 start_gate: self.start_gate,
                 #[cfg(target_os = "macos")]
@@ -1627,6 +1628,14 @@ async fn build_instant_recording_actor(
 
             #[cfg(not(target_os = "linux"))]
             let screen_info = screen_source.info();
+            #[cfg(target_os = "linux")]
+            let (screen_capture, system_audio_source) = match &inputs.start_gate {
+                Some(gate) if crate::sources::screen_capture::prefers_wayland_portal() => {
+                    gate.await_portal(screen_source.to_sources()).await?
+                }
+                _ => screen_source.to_sources().await?,
+            };
+            #[cfg(not(target_os = "linux"))]
             let (screen_capture, system_audio_source) = screen_source.to_sources().await?;
             #[cfg(target_os = "linux")]
             let screen_info = screen_capture.video_info();
