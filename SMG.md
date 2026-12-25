@@ -66,11 +66,11 @@ What we carry on top of upstream. `git log --first-parent --oneline main..smg` i
 
 | Branch | Type | Upstream PR | State | Upstream files touched |
 | --- | --- | --- | --- | --- |
-| `feat/preview-og-fallback-relative-redirect` | A | [CapSoftware/Cap#3963](https://github.com/CapSoftware/Cap/pull/3963) | In smg ([#10](https://github.com/Solomedia/cap/pull/10)), PR open upstream | `apps/web/app/api/video/preview/route.ts` |
+| `feat/preview-og-fallback-relative-redirect` | A | [CapSoftware/Cap#3963](https://github.com/CapSoftware/Cap/pull/3963) | Merged upstream 2026-12-25 (as the self-hosted path, behind `NEXT_PUBLIC_IS_CAP`); `smg` now carries upstream's version with the 2026-12-25 sync | None (no diff against `main`) |
 | `feat/share-unfurl-ai-summary` | A | Not opened (improvement, not a fix; propose later if wanted) | In smg ([#11](https://github.com/Solomedia/cap/pull/11)) | `apps/web/app/s/[videoId]/page.tsx`, `apps/web/lib/share-video-metadata.ts` |
 | `feat/google-account-linking` | A | [CapSoftware/Cap#3964](https://github.com/CapSoftware/Cap/pull/3964) | In smg ([#12](https://github.com/Solomedia/cap/pull/12)), PR open upstream | `packages/database/auth/auth-options.ts`, `apps/web/app/(org)/login/form.tsx` |
 | `feat/self-hosted-geoip` | A | [CapSoftware/Cap#4158](https://github.com/CapSoftware/Cap/pull/4158) | In smg ([#21](https://github.com/Solomedia/cap/pull/21), [#23](https://github.com/Solomedia/cap/pull/23)), PR open upstream | `apps/web/app/api/analytics/track/route.ts`, `apps/web/app/api/mobile/[...route]/route.ts`, `packages/env/server.ts`, `apps/web/package.json`, `bun.lock`, `README.md` |
-| `feat/lp-loom-dynamic` | A | [CapSoftware/Cap#5899](https://github.com/CapSoftware/Cap/pull/5899) | In smg (with the 2026-12-18 sync, [#39](https://github.com/Solomedia/cap/pull/39)), PR open upstream. Dropped as soon as upstream merges the PR or ships its own fix (take upstream's version) | `apps/web/app/(site)/lp/loom/page.tsx` |
+| `feat/lp-loom-dynamic` | A | [CapSoftware/Cap#5899](https://github.com/CapSoftware/Cap/pull/5899) | Merged upstream 2026-12-24 (carried by the maintainer as CapSoftware/Cap#6256); `smg` now carries upstream's version with the 2026-12-25 sync | None (no diff against `main`) |
 | `internal/transcript-backfill` | B | Not opened (operator route for our imported backlog) | In smg ([#26](https://github.com/Solomedia/cap/pull/26)) | None: new files only (`apps/web/app/api/internal/transcripts/backfill/route.ts`, `apps/web/lib/transcript-backfill.ts`, its unit test) |
 
 Type A: upstream-able (`feat/*`). Type B: SMG-only (`internal/*`). States: `In smg`, `PR open`, `Merged upstream`, `Rejected upstream → SMG-only`, `Closed stale upstream`.
@@ -86,10 +86,10 @@ The fork exists to carry fixes upstream hasn't merged yet. Once what we carry we
 
 Measured on 2026-11-19, two things keep it today:
 
-- **Patches we can't lose yet:** Google account linking ([CapSoftware/Cap#3964](https://github.com/CapSoftware/Cap/pull/3964)), without which accounts imported from Loom can't sign in with Google, and the preview OG fix ([CapSoftware/Cap#3963](https://github.com/CapSoftware/Cap/pull/3963)), without which Slack previews break on our domain. GeoIP view locations and the AI summary in link previews are nice to have; the transcript backfill route has done its job.
+- **Patches we can't lose yet:** Google account linking ([CapSoftware/Cap#3964](https://github.com/CapSoftware/Cap/pull/3964)), without which accounts imported from Loom can't sign in with Google. The preview OG fix ([CapSoftware/Cap#3963](https://github.com/CapSoftware/Cap/pull/3963)) was merged upstream on 2026-12-25. GeoIP view locations and the AI summary in link previews are nice to have; the transcript backfill route has done its job.
 - **Upstream publishes `cap-web` by hand:** `docker-build-web.yml` is `workflow_dispatch` only. Recent builds were 2026-06-30, 07-16, 09-07, 11-04 and 11-16, so on the official image updates arrive with gaps of up to two months.
 
-Revisit at each sync. Drop the fork when #3964 and #3963 are merged upstream (or no longer needed) and the official image is published often enough to rely on.
+Revisit at each sync. Drop the fork when #3964 is merged upstream (or no longer needed) and the official image is published often enough to rely on.
 
 **Update 2026-12-01:** none of our six open upstream PRs has had a maintainer review or comment since 2026-11-23, so we treat the fork as long-term and stop refreshing those branches every week. A branch gets `main` merged into it only when the maintainer engages with its PR or GitHub reports a conflict. If upstream closes one as stale, its change stays in `smg` and only its ledger state changes. On #3964: it stops mattering once every account without a linked Google login signs in with Google once while we run the fork (13 accounts on 2026-12-01). #3963 has no workaround.
 
