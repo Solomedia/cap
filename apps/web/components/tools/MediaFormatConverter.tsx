@@ -6,11 +6,12 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { trackEvent } from "@/app/utils/analytics";
+import { encodeGif } from "@/lib/encode-gif";
 import {
 	convertGifToMp4,
-	convertMovToMp4,
 	convertMp4ToMov,
 	convertMp4ToWebm,
+	convertVideoToMp4,
 	isConversionCancelled,
 	type MediaConversionOptions,
 } from "@/lib/media-converters";
@@ -142,6 +143,27 @@ export const getMimeType = (format: string): string => {
 	}
 };
 
+function hasPaintedPixel(ctx: CanvasRenderingContext2D) {
+	const { width, height } = ctx.canvas;
+	const painted = (x: number, y: number) =>
+		ctx.getImageData(Math.floor(x * width), Math.floor(y * height), 1, 1)
+			.data[3] !== 0;
+	if (
+		painted(0.5, 0.5) ||
+		painted(0.25, 0.25) ||
+		painted(0.75, 0.25) ||
+		painted(0.25, 0.75) ||
+		painted(0.75, 0.75)
+	)
+		return true;
+
+	const { data } = ctx.getImageData(0, 0, width, height);
+	for (let i = 3; i < data.length; i += 4) {
+		if (data[i] !== 0) return true;
+	}
+	return false;
+}
+
 interface MediaFormatConverterProps {
 	initialConversionPath: string;
 }
@@ -170,7 +192,6 @@ export const MediaFormatConverter = ({
 		"webm",
 	]);
 	const [isSafari, setIsSafari] = useState(false);
-	const [isFirefox, setIsFirefox] = useState(false);
 
 	const [gifQuality, setGifQuality] = useState(18);
 	const [gifFps, setGifFps] = useState(15);
@@ -199,6 +220,12 @@ export const MediaFormatConverter = ({
 		outputUrlRef.current = url;
 		setOutputUrl(url);
 		return url;
+	};
+
+	const clearOutput = () => {
+		revokeOutputUrl();
+		setOutputUrl(null);
+		recordedChunksRef.current = [];
 	};
 
 	useEffect(() => {
@@ -251,9 +278,6 @@ export const MediaFormatConverter = ({
 			navigator.userAgent,
 		);
 		setIsSafari(isSafariBrowser);
-
-		const isFirefoxBrowser = navigator.userAgent.indexOf("Firefox") !== -1;
-		setIsFirefox(isFirefoxBrowser);
 	}, []);
 
 	useEffect(() => {
@@ -285,9 +309,7 @@ export const MediaFormatConverter = ({
 
 		setError(null);
 		setFile(null);
-		revokeOutputUrl();
-		setOutputUrl(null);
-		recordedChunksRef.current = [];
+		clearOutput();
 
 		const expectedMimeType = getMimeType(currentSourceFormat);
 
@@ -427,10 +449,10 @@ export const MediaFormatConverter = ({
 			) {
 				await runInBrowserConversion(file, convertMp4ToMov, run);
 			} else if (
-				currentSourceFormat === "mov" &&
+				(currentSourceFormat === "mov" || currentSourceFormat === "webm") &&
 				currentTargetFormat === "mp4"
 			) {
-				await runInBrowserConversion(file, convertMovToMp4, run);
+				await runInBrowserConversion(file, convertVideoToMp4, run);
 			} else if (
 				currentSourceFormat === "mp4" &&
 				currentTargetFormat === "webm"
@@ -552,36 +574,6 @@ export const MediaFormatConverter = ({
 			videoElement.load();
 		};
 		run.onAbort(releaseVideo);
-		const waitVideo = async (
-			event: "loadedmetadata" | "loadeddata" | "seeked",
-			trigger: () => void,
-		) => {
-			if (run.isStale()) throw abortError();
-			await new Promise<void>((resolveWait, rejectWait) => {
-				let done = false;
-				const onAbort = () => {
-					if (done) return;
-					done = true;
-					rejectWait(abortError());
-				};
-				run.signal.addEventListener("abort", onAbort, { once: true });
-				waitForVideoEvent(videoElement, event, trigger)
-					.then(() => {
-						run.signal.removeEventListener("abort", onAbort);
-						if (!done) {
-							done = true;
-							resolveWait();
-						}
-					})
-					.catch((err) => {
-						run.signal.removeEventListener("abort", onAbort);
-						if (!done) {
-							done = true;
-							rejectWait(err);
-						}
-					});
-			});
-		};
 
 		try {
 			const parser = await import("@remotion/media-parser");
@@ -628,18 +620,19 @@ export const MediaFormatConverter = ({
 			const targetWidth = Math.max(1, Math.floor(originalWidth * scale));
 			const targetHeight = Math.max(1, Math.floor(originalHeight * scale));
 
-			const GifModule = await import("gif.js");
-			if (run.isStale()) throw abortError();
-			const GIF = GifModule.default;
-
 			videoElement.muted = true;
 			videoElement.playsInline = true;
 			videoElement.preload = "auto";
 			videoUrl = URL.createObjectURL(inputFile);
 			const sourceUrl = videoUrl;
-			await waitVideo("loadedmetadata", () => {
-				videoElement.src = sourceUrl;
-			});
+			await waitForVideoEvent(
+				videoElement,
+				"loadedmetadata",
+				() => {
+					videoElement.src = sourceUrl;
+				},
+				run.signal,
+			);
 			if (run.isStale()) throw abortError();
 
 			const videoDuration = videoElement.duration;
@@ -665,59 +658,67 @@ export const MediaFormatConverter = ({
 				throw new Error("Failed to get canvas context");
 			}
 
-			const gifEncoder = new GIF({
-				workers: 2,
-				quality: gifQuality,
-				width: targetWidth,
-				height: targetHeight,
-				workerScript: "/gif.worker.js",
-				dither: gifDithering,
-			});
-			run.onAbort(() => {
-				(gifEncoder as { abort?: () => void }).abort?.();
-			});
+			const copy = document.createElement("canvas");
+			copy.width = targetWidth;
+			copy.height = targetHeight;
+			const pixels = copy.getContext("2d");
+			if (!pixels) throw new Error("Failed to get canvas context");
 
-			const captureFrame = async (
-				time: number,
-				isFirstFrame: boolean,
-			): Promise<void> => {
-				if (isFirstFrame) {
-					if (videoElement.readyState < 2) {
-						await waitVideo("loadeddata", () => {});
+			const drawFrame = async (index: number, signal: AbortSignal) => {
+				const time = index * (videoDuration / frameCount);
+				const seek = (position: number) =>
+					waitForVideoEvent(
+						videoElement,
+						"seeked",
+						() => {
+							videoElement.currentTime = position;
+						},
+						signal,
+					);
+				if (index === 0 && videoElement.readyState < 2) {
+					await waitForVideoEvent(videoElement, "loadeddata", () => {}, signal);
+				}
+				if (run.isStale()) throw abortError();
+				const atTime = Math.abs(videoElement.currentTime - time) <= 1e-6;
+				if (index === 0 && atTime) {
+					const primeTime = Math.min(1e-3, videoDuration * 0.5);
+					if (primeTime > 1e-6) {
+						await seek(primeTime);
+						await seek(0);
 					}
-					if (run.isStale()) throw abortError();
-					// Ensure frame 0 is actually painted instead of skipping a no-op seek at t=0.
-					if (Math.abs(videoElement.currentTime - time) <= 1e-6) {
-						const primeTime = Math.min(1e-3, videoDuration * 0.5);
-						if (primeTime > 1e-6) {
-							await waitVideo("seeked", () => {
-								videoElement.currentTime = primeTime;
-							});
-							if (run.isStale()) throw abortError();
-							await waitVideo("seeked", () => {
-								videoElement.currentTime = time;
-							});
-						}
-					} else {
-						await waitVideo("seeked", () => {
-							videoElement.currentTime = time;
-						});
-					}
-				} else if (Math.abs(videoElement.currentTime - time) > 1e-6) {
-					await waitVideo("seeked", () => {
-						videoElement.currentTime = time;
-					});
+				} else if (!atTime) {
+					await seek(time);
 				}
 				if (run.isStale()) throw abortError();
 				ctx.drawImage(videoElement, 0, 0, targetWidth, targetHeight);
-				gifEncoder.addFrame(canvas, { delay: frameDelay, copy: true });
 			};
 
-			gifEncoder.on("progress", (encodeProgress: number) => {
-				if (!run.isStale()) {
-					setProgress(Math.min(Math.round(50 + encodeProgress * 45), 95));
+			const captureFrame = async (index: number, signal: AbortSignal) => {
+				await drawFrame(index, signal);
+				// Safari can finish the seek to zero with no pixels on the canvas.
+				if (index === 0 && !hasPaintedPixel(ctx)) {
+					signal.throwIfAborted();
+					const retry = new AbortController();
+					const cancel = () => retry.abort(signal.reason);
+					const timeout = new DOMException(
+						"GIF frame retry timed out",
+						"TimeoutError",
+					);
+					const timer = setTimeout(() => retry.abort(timeout), 2000);
+					signal.addEventListener("abort", cancel);
+					try {
+						await drawFrame(0, retry.signal);
+						if (!hasPaintedPixel(ctx)) await drawFrame(0, retry.signal);
+					} catch (error) {
+						if (signal.aborted || error !== timeout) throw error;
+					} finally {
+						clearTimeout(timer);
+						signal.removeEventListener("abort", cancel);
+					}
 				}
-			});
+				pixels.fillRect(0, 0, targetWidth, targetHeight);
+				pixels.drawImage(canvas, 0, 0);
+			};
 
 			await videoElement.play();
 			videoElement.pause();
@@ -725,41 +726,14 @@ export const MediaFormatConverter = ({
 			if (run.isStale()) throw abortError();
 			setProgress(5);
 
-			const frameInterval = videoDuration / frameCount;
-			for (let i = 0; i < frameCount; i++) {
-				if (run.isStale()) throw abortError();
-				const frameTime = i * frameInterval;
-				await captureFrame(frameTime, i === 0);
-				if (run.isStale()) throw abortError();
-
-				const captureProgress = ((i + 1) / frameCount) * 45;
-				setProgress(Math.min(Math.round(5 + captureProgress), 50));
-			}
-
-			setProgress(50);
-
-			const gifBlob = await new Promise<Blob>((resolve, reject) => {
-				let settled = false;
-				const finishWith = (cb: () => void) => {
-					if (settled) return;
-					settled = true;
-					cb();
-				};
-				run.onAbort(() => {
-					finishWith(() => reject(abortError()));
-				});
-				gifEncoder.on("finished", (blob: Blob) => {
-					finishWith(() => resolve(blob));
-				});
-				gifEncoder.on("error", (err: unknown) => {
-					finishWith(() =>
-						reject(
-							err instanceof Error ? err : new Error("GIF encoding failed"),
-						),
-					);
-				});
-				gifEncoder.render();
-			});
+			const gifBlob = await encodeGif(
+				pixels,
+				frameCount,
+				{ delay: frameDelay, quality: gifQuality, dither: gifDithering },
+				captureFrame,
+				setProgress,
+				run.signal,
+			);
 
 			if (run.isStale()) return;
 			publishOutputUrl(gifBlob);
@@ -1103,7 +1077,11 @@ export const MediaFormatConverter = ({
 			{currentTargetFormat === "gif" && (
 				<div className="mb-6 border border-gray-200 rounded-lg p-4">
 					<h3 className="text-lg font-medium mb-3">GIF Settings</h3>
-					<div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+					<fieldset
+						disabled={isConverting}
+						onChange={clearOutput}
+						className="grid grid-cols-1 sm:grid-cols-2 gap-4"
+					>
 						<div>
 							<label className="block text-sm font-medium text-gray-700 mb-1">
 								Quality (Lower is better)
@@ -1180,7 +1158,7 @@ export const MediaFormatConverter = ({
 								Dithering can improve color appearance but may introduce noise
 							</p>
 						</div>
-					</div>
+					</fieldset>
 				</div>
 			)}
 
@@ -1346,21 +1324,10 @@ export const MediaFormatConverter = ({
 						<p>
 							<strong>Safari Compatibility Notice:</strong> Safari has limited
 							support for some media conversion features. For best results,
-							consider using Chrome or Firefox.
+							consider using Chrome or Edge.
 						</p>
 					</div>
 				)}
-				{isFirefox &&
-					currentSourceFormat === "webm" &&
-					currentTargetFormat === "mp4" && (
-						<div className="mt-3 p-3 bg-yellow-50 border border-yellow-200 rounded-md text-yellow-700">
-							<p>
-								<strong>Firefox Compatibility Notice:</strong> Firefox doesn't
-								fully support converting WebM to MP4. The file will be encoded
-								using WebM container format. For best results, try using Chrome.
-							</p>
-						</div>
-					)}
 				{currentTargetFormat === "gif" && (
 					<div className="mt-3 p-3 bg-blue-50 border border-blue-200 rounded-md text-blue-700">
 						<p>

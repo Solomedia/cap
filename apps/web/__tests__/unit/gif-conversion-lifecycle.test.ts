@@ -3,7 +3,11 @@
 import { act, type ComponentProps, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MediaFormatConverter } from "@/components/tools/MediaFormatConverter";
+import {
+	getMimeType,
+	MediaFormatConverter,
+} from "@/components/tools/MediaFormatConverter";
+import { convertVideoToMp4 } from "@/lib/media-converters";
 
 vi.mock("@cap/ui", () => ({
 	Button: (props: ComponentProps<"button">) =>
@@ -19,12 +23,16 @@ vi.mock("next/navigation", () => ({
 }));
 vi.mock("@/app/utils/analytics", () => ({ trackEvent: vi.fn() }));
 
+vi.mock("@/lib/media-converters", async (importOriginal) => ({
+	...(await importOriginal<typeof import("@/lib/media-converters")>()),
+	convertVideoToMp4: vi.fn(),
+}));
+
 const mocks = vi.hoisted(() => ({
 	framesAdded: [] as { delay?: number }[],
 	gifAborted: false,
-	emitProgress: null as ((progress: number) => void) | null,
+	pending: [] as (() => void)[],
 	deferRender: false,
-	finishRender: null as (() => void) | null,
 	renderStarted: null as (() => void) | null,
 	renderCompleted: null as (() => void) | null,
 	webcodecsAborted: false,
@@ -59,37 +67,29 @@ vi.mock("@remotion/webcodecs", () => ({
 	},
 }));
 
-vi.mock("gif.js", () => ({
-	default: class {
-		private handlers = new Map<string, (...args: unknown[]) => void>();
-		addFrame(_canvas: unknown, options: { delay?: number }) {
-			mocks.framesAdded.push(options);
+class TestWorker {
+	onmessage?: (event: {
+		data: { index: number; data: Uint8Array[]; cursor: number };
+	}) => void;
+	terminate() {
+		mocks.gifAborted = true;
+	}
+	postMessage(frame: { index: number; delay: number; last: boolean }) {
+		mocks.framesAdded.push(frame);
+		const complete = () => {
+			this.onmessage?.({
+				data: { index: frame.index, data: [new Uint8Array([1])], cursor: 1 },
+			});
+			if (frame.last) mocks.renderCompleted?.();
+		};
+		if (mocks.deferRender) {
+			mocks.pending.push(complete);
+			if (mocks.pending.length === 2) mocks.renderStarted?.();
+		} else {
+			queueMicrotask(complete);
 		}
-		on(event: string, callback: (...args: unknown[]) => void) {
-			this.handlers.set(event, callback);
-		}
-		abort() {
-			mocks.gifAborted = true;
-		}
-		render() {
-			mocks.emitProgress = (progress: number) => {
-				this.handlers.get("progress")?.(progress);
-			};
-			const complete = () => {
-				this.handlers.get("finished")?.(
-					new Blob(["GIF89a"], { type: "image/gif" }),
-				);
-				mocks.renderCompleted?.();
-			};
-			if (mocks.deferRender) {
-				mocks.finishRender = complete;
-				mocks.renderStarted?.();
-			} else {
-				complete();
-			}
-		}
-	},
-}));
+	}
+}
 
 async function flushMicrotasks(turns = 6) {
 	for (let i = 0; i < turns; i++) {
@@ -104,6 +104,8 @@ let videoDuration: number;
 let currentTime: number;
 let readyState: number;
 let noOpSeekAtZero: boolean;
+let emptyDraws: number;
+let cornerLogo: boolean;
 let eventLog: string[];
 let revokedUrls: string[];
 let originalCreateUrl: typeof URL.createObjectURL;
@@ -113,9 +115,9 @@ let addedResizeShim: boolean;
 beforeEach(() => {
 	mocks.framesAdded = [];
 	mocks.gifAborted = false;
-	mocks.emitProgress = null;
+	mocks.pending = [];
+	vi.stubGlobal("Worker", TestWorker);
 	mocks.deferRender = false;
-	mocks.finishRender = null;
 	mocks.renderStarted = null;
 	mocks.renderCompleted = null;
 	mocks.webcodecsAborted = false;
@@ -125,6 +127,8 @@ beforeEach(() => {
 	currentTime = 0;
 	readyState = 0;
 	noOpSeekAtZero = false;
+	emptyDraws = 0;
+	cornerLogo = false;
 	eventLog = [];
 	revokedUrls = [];
 	addedResizeShim = false;
@@ -139,13 +143,13 @@ beforeEach(() => {
 	originalCreateUrl = URL.createObjectURL;
 	originalRevokeUrl = URL.revokeObjectURL;
 	let urlIndex = 0;
-	URL.createObjectURL = (blob: Blob | MediaSource) => {
+	URL.createObjectURL = vi.fn((blob: Blob | MediaSource) => {
 		const isOutput =
 			blob instanceof Blob &&
 			!(blob instanceof File) &&
 			(blob.type === "image/gif" || blob.type === "video/mp4");
 		return isOutput ? `blob:output-${++urlIndex}` : `blob:input-${++urlIndex}`;
-	};
+	});
 	URL.revokeObjectURL = (url: string) => {
 		revokedUrls.push(url);
 	};
@@ -216,8 +220,22 @@ beforeEach(() => {
 	vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
 	vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
 	vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+	let alpha = 255;
 	vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
-		drawImage: vi.fn(() => {
+		canvas: { width: 320, height: 180 },
+		fillRect: vi.fn(),
+		getImageData: (_x: number, _y: number, width: number, height: number) => {
+			const data = new Uint8ClampedArray(width * height * 4);
+			data[3] = cornerLogo ? 0 : alpha;
+			if (width > 1) {
+				eventLog.push("full read");
+				if (cornerLogo) data[data.length - 1] = 128;
+			}
+			return { data };
+		},
+		drawImage: vi.fn((source: CanvasImageSource) => {
+			if (!(source instanceof HTMLVideoElement)) return;
+			alpha = emptyDraws-- > 0 ? 0 : 255;
 			eventLog.push(`draw:${currentTime}`);
 		}),
 	} as unknown as CanvasRenderingContext2D);
@@ -299,6 +317,70 @@ describe("MediaFormatConverter", () => {
 		expect(beforeDraw).toContain("seeked:0");
 	});
 
+	it.each([
+		{ empty: 0, logo: false, draws: 1, scans: 0 },
+		{ empty: 1, logo: false, draws: 2, scans: 1 },
+		{ empty: 2, logo: false, draws: 3, scans: 2 },
+		{ empty: 3, logo: false, draws: 3, scans: 2 },
+		{ empty: 0, logo: true, draws: 1, scans: 1 },
+	])(
+		"retries only an empty first frame (empty draws: $empty, corner logo: $logo)",
+		async ({ empty, logo, draws, scans }) => {
+			emptyDraws = empty;
+			cornerLogo = logo;
+			videoDuration = 0.2;
+			const finished = Promise.withResolvers<void>();
+			mocks.renderCompleted = () => finished.resolve();
+			await mountAndSelectFile(
+				"mp4-to-gif",
+				new File(["mp4"], "start.mp4", { type: "video/mp4" }),
+			);
+
+			await act(async () => {
+				findButton("Convert to GIF")?.click();
+				await finished.promise;
+			});
+
+			expect(eventLog.filter((event) => event === "full read")).toHaveLength(
+				mocks.framesAdded.length + scans,
+			);
+			expect(eventLog.filter((event) => event.startsWith("draw:"))).toEqual([
+				...Array(draws).fill("draw:0"),
+				`draw:${videoDuration / 3}`,
+				`draw:${2 * (videoDuration / 3)}`,
+			]);
+			expect(mocks.framesAdded).toHaveLength(3);
+			expect(findButton("Download GIF")).toBeDefined();
+		},
+	);
+
+	it("recovers an empty first draw without AbortSignal.any or timeout", async () => {
+		emptyDraws = 1;
+		videoDuration = 0.2;
+		await mountAndSelectFile(
+			"mp4-to-gif",
+			new File(["mp4"], "empty.mp4", { type: "video/mp4" }),
+		);
+		const released = Promise.withResolvers<void>();
+		vi.mocked(HTMLMediaElement.prototype.load).mockImplementationOnce(() =>
+			released.resolve(),
+		);
+		const methods = Object.getOwnPropertyDescriptors(AbortSignal);
+		try {
+			Reflect.deleteProperty(AbortSignal, "any");
+			Reflect.deleteProperty(AbortSignal, "timeout");
+			await act(async () => {
+				findButton("Convert to GIF")?.click();
+				await released.promise;
+			});
+		} finally {
+			Object.defineProperties(AbortSignal, methods);
+		}
+
+		expect(eventLog.filter((event) => event === "draw:0")).toHaveLength(2);
+		expect(findButton("Download GIF")).toBeDefined();
+	});
+
 	it("releases the file on unmount even when play is pending", async () => {
 		const started = Promise.withResolvers<void>();
 		const playback = Promise.withResolvers<void>();
@@ -378,24 +460,62 @@ describe("MediaFormatConverter", () => {
 			findButton("Convert to GIF")?.click();
 			await renderStarted.promise;
 		});
-		expect(container.textContent).toContain("Converting... 50%");
+		expect(container.textContent).toContain("Converting... 11%");
+		expect(mocks.framesAdded).toHaveLength(2);
+		expect(
+			eventLog.filter((event) => event.startsWith("seeked:")),
+		).toHaveLength(4);
 
 		await act(async () => {
-			mocks.emitProgress?.(0.02);
+			mocks.pending.pop()?.();
+			await flushMicrotasks();
 		});
-		expect(container.textContent).toContain("Converting... 51%");
+		expect(container.textContent).toContain("Converting... 17%");
+		expect(mocks.framesAdded).toHaveLength(3);
 
 		await act(async () => {
-			mocks.emitProgress?.(0.5);
-		});
-		expect(container.textContent).toContain("Converting... 73%");
-
-		await act(async () => {
-			mocks.finishRender?.();
+			mocks.deferRender = false;
+			for (const finish of mocks.pending) finish();
 			await finished.promise;
 			await flushMicrotasks();
 		});
 		expect(findButton("Download GIF")).toBeDefined();
+	});
+
+	it("asks for a new conversion when a GIF setting changes", async () => {
+		mocks.deferRender = true;
+		const renderStarted = Promise.withResolvers<void>();
+		const finished = Promise.withResolvers<void>();
+		mocks.renderStarted = () => renderStarted.resolve();
+		mocks.renderCompleted = () => finished.resolve();
+		await mountAndSelectFile(
+			"mp4-to-gif",
+			new File(["mp4"], "clip.mp4", { type: "video/mp4" }),
+		);
+		const dithering = container.querySelector(
+			"input[type=checkbox]",
+		) as HTMLInputElement;
+
+		await act(async () => {
+			findButton("Convert to GIF")?.click();
+			await renderStarted.promise;
+		});
+		await act(async () => dithering.click());
+		expect(dithering.checked).toBe(false);
+
+		await act(async () => {
+			mocks.deferRender = false;
+			for (const finish of mocks.pending) finish();
+			await finished.promise;
+			await flushMicrotasks();
+		});
+		expect(findButton("Download GIF")).toBeDefined();
+
+		await act(async () => dithering.click());
+		expect(dithering.checked).toBe(true);
+		expect(findButton("Download GIF")).toBeUndefined();
+		expect(findButton("Convert to GIF")).toBeDefined();
+		expect(revokedUrls).toEqual(["blob:input-1", "blob:output-2"]);
 	});
 
 	it("drops output when switching formats mid-encode", async () => {
@@ -418,7 +538,7 @@ describe("MediaFormatConverter", () => {
 		) as HTMLAnchorElement;
 		await act(async () => {
 			switchToWebm.click();
-			mocks.finishRender?.();
+			for (const finish of mocks.pending) finish();
 			await flushMicrotasks(10);
 		});
 
@@ -426,46 +546,77 @@ describe("MediaFormatConverter", () => {
 		expect(container.textContent).not.toContain("Conversion complete!");
 	});
 
-	it("aborts active work and revokes object URLs on unmount", async () => {
-		await mountAndSelectFile(
-			"webm-to-mp4",
-			new File(["webm"], "clip.webm", { type: "video/webm" }),
-		);
+	it.each(["webm", "mkv"])(
+		"releases the completed %s export exactly once on unmount",
+		async (format) => {
+			if (format === "webm") {
+				vi.mocked(convertVideoToMp4).mockResolvedValueOnce(
+					new Blob(["mp4"], { type: "video/mp4" }),
+				);
+			}
+			await mountAndSelectFile(
+				`${format}-to-mp4`,
+				new File([format], `clip.${format}`, { type: getMimeType(format) }),
+			);
 
-		await act(async () => {
-			findButton("Convert to MP4")?.click();
-			await flushMicrotasks(10);
-		});
-		expect(findButton("Download MP4")).toBeDefined();
-		expect(revokedUrls).toEqual([]);
+			await act(async () => {
+				findButton("Convert to MP4")?.click();
+			});
+			expect(findButton("Download MP4")).toBeDefined();
+			expect(URL.createObjectURL).toHaveBeenCalledOnce();
+			expect(revokedUrls).toEqual([]);
 
-		await act(async () => {
-			root.unmount();
-			mounted = false;
-		});
-		expect(revokedUrls).toEqual(["blob:output-1"]);
+			await act(async () => {
+				root.unmount();
+				mounted = false;
+			});
+			expect(revokedUrls).toEqual(["blob:output-1"]);
+		},
+	);
 
-		root = createRoot(container);
-		const secondStarted = Promise.withResolvers<void>();
-		mocks.webcodecsConvertImpl = () => {
-			secondStarted.resolve();
-			return new Promise<{ save: () => Promise<Blob> }>(() => {});
-		};
+	it.each(["webm", "mkv"])(
+		"aborts the %s export on unmount and ignores a late result",
+		async (format) => {
+			const started = Promise.withResolvers<void>();
+			const result = Promise.withResolvers<Blob>();
+			const aborted = vi.fn();
+			if (format === "webm") {
+				vi.mocked(convertVideoToMp4).mockImplementationOnce((_, { signal }) => {
+					signal.addEventListener("abort", aborted);
+					started.resolve();
+					return result.promise;
+				});
+			} else {
+				mocks.webcodecsConvertImpl = async () => {
+					started.resolve();
+					return { save: () => result.promise };
+				};
+			}
 
-		await mountAndSelectFile(
-			"webm-to-mp4",
-			new File(["webm"], "second.webm", { type: "video/webm" }),
-		);
+			await mountAndSelectFile(
+				`${format}-to-mp4`,
+				new File([format], `clip.${format}`, { type: getMimeType(format) }),
+			);
+			await act(async () => {
+				findButton("Convert to MP4")?.click();
+				await started.promise;
+			});
+			if (format === "webm") expect(aborted).not.toHaveBeenCalled();
+			else expect(mocks.webcodecsAborted).toBe(false);
 
-		await act(async () => {
-			findButton("Convert to MP4")?.click();
-			await secondStarted.promise;
-		});
+			await act(async () => {
+				root.unmount();
+				mounted = false;
+			});
+			if (format === "webm") expect(aborted).toHaveBeenCalledOnce();
+			else expect(mocks.webcodecsAborted).toBe(true);
 
-		await act(async () => {
-			root.unmount();
-			mounted = false;
-		});
-		expect(mocks.webcodecsAborted).toBe(true);
-	});
+			await act(async () => {
+				result.resolve(new Blob(["late"], { type: "video/mp4" }));
+				await result.promise;
+			});
+			expect(URL.createObjectURL).not.toHaveBeenCalled();
+			expect(revokedUrls).toEqual([]);
+		},
+	);
 });
