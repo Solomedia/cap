@@ -1,13 +1,17 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { StreamTargetChunk } from "mediabunny";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	convertGifToMp4,
 	convertMp4ToMov,
 	convertMp4ToWebm,
+	convertVideoToMp4,
 } from "@/lib/media-converters";
 
 const state = vi.hoisted(() => ({
+	MatroskaInputFormat: class {},
+	stream: null as WritableStream<StreamTargetChunk> | null,
 	dispose: vi.fn(),
 	abortInAdd: null as AbortController | null,
 	cancelOutput: vi.fn().mockResolvedValue(undefined),
@@ -22,6 +26,7 @@ const state = vi.hoisted(() => ({
 vi.mock("@/lib/mp4-presentation", () => ({ getMp4Trim: state.getTrim }));
 vi.mock("mediabunny", () => ({
 	ALL_FORMATS: [],
+	MatroskaInputFormat: state.MatroskaInputFormat,
 	BlobSource: class {},
 	BufferTarget: class {
 		buffer = new ArrayBuffer(8);
@@ -30,6 +35,7 @@ vi.mock("mediabunny", () => ({
 		init: state.conversionInit,
 	},
 	Input: class {
+		getFormat = async () => new state.MatroskaInputFormat();
 		getFirstTimestamp = state.getFirstTimestamp;
 		getPrimaryVideoTrack = async () => ({ getColorSpace: state.getColorSpace });
 		dispose = state.dispose;
@@ -37,6 +43,11 @@ vi.mock("mediabunny", () => ({
 	MovOutputFormat: class {},
 	WebMOutputFormat: class {},
 	Mp4OutputFormat: class {},
+	StreamTarget: class {
+		constructor(stream: WritableStream<StreamTargetChunk>) {
+			state.stream = stream;
+		}
+	},
 	Output: class {
 		target = { buffer: new ArrayBuffer(8) };
 		addVideoTrack() {}
@@ -59,6 +70,7 @@ vi.mock("mediabunny", () => ({
 
 beforeEach(() => {
 	state.abortInAdd = null;
+	state.stream = null;
 	state.dispose.mockClear();
 	state.cancelOutput.mockClear();
 	state.cancelConversion.mockClear();
@@ -74,6 +86,17 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 	vi.restoreAllMocks();
 });
+
+async function writeWebm() {
+	const writer = state.stream?.getWriter();
+	if (!writer) throw new Error("Missing WebM stream");
+	await writer.write({
+		type: "write",
+		position: 0,
+		data: new Uint8Array([26]),
+	});
+	await writer.close();
+}
 
 describe("media-converters abort handling", () => {
 	it("encodes both tracks for an edited MP4", async () => {
@@ -112,7 +135,7 @@ describe("media-converters abort handling", () => {
 		expect(state.getColorSpace).not.toHaveBeenCalled();
 	});
 
-	function startConversion(target: "editedMov" | "webm") {
+	function startConversion(target: "editedMov" | "webm" | "mp4") {
 		vi.useFakeTimers();
 		const started = Promise.withResolvers<void>();
 		const done = Promise.withResolvers<void>();
@@ -130,8 +153,13 @@ describe("media-converters abort handling", () => {
 			cancel: vi.fn(() => new Promise<void>(() => {})),
 		};
 		state.conversionInit.mockResolvedValueOnce(conversion);
-		const convert = target === "webm" ? convertMp4ToWebm : convertMp4ToMov;
-		const run = convert(new Blob(["mp4"]), {
+		const convert =
+			target === "webm"
+				? convertMp4ToWebm
+				: target === "mp4"
+					? convertVideoToMp4
+					: convertMp4ToMov;
+		const run = convert(new Blob([target === "mp4" ? "webm" : "mp4"]), {
 			signal: new AbortController().signal,
 			onProgress: vi.fn(),
 		});
@@ -209,7 +237,7 @@ describe("media-converters abort handling", () => {
 		state.conversionInit.mockResolvedValueOnce({
 			isValid: true,
 			discardedTracks: [],
-			execute: vi.fn(),
+			execute: writeWebm,
 		});
 		await convertMp4ToWebm(new Blob(["mp4"]), {
 			signal: new AbortController().signal,
@@ -248,7 +276,7 @@ describe("media-converters abort handling", () => {
 		state.conversionInit.mockResolvedValueOnce({
 			isValid: true,
 			discardedTracks: [],
-			execute: async () => {},
+			execute: writeWebm,
 		});
 		const out = await convertMp4ToWebm(
 			new Blob([new Uint8Array(source)], { type: "video/mp4" }),
@@ -265,6 +293,7 @@ describe("media-converters abort handling", () => {
 			}),
 		);
 		expect(out.type).toBe("video/webm");
+		expect(out.size).toBe(1);
 	});
 
 	it("honors the end when converting a trimmed MP4 to WebM", async () => {
@@ -273,7 +302,7 @@ describe("media-converters abort handling", () => {
 		state.conversionInit.mockResolvedValueOnce({
 			isValid: true,
 			discardedTracks: [],
-			execute: vi.fn(),
+			execute: writeWebm,
 		});
 		await convertMp4ToWebm(new Blob(["mp4"]), {
 			signal: new AbortController().signal,
@@ -289,6 +318,59 @@ describe("media-converters abort handling", () => {
 		);
 	});
 
+	it("keeps a long WebM recording alive from track progress without a header length", async () => {
+		const { started, conversion, done, run } = startConversion("mp4");
+		await started.promise;
+		const { video, audio, tracks } =
+			state.conversionInit.mock.calls[0]?.[0] ?? {};
+		expect(tracks).toBe("all");
+		expect(audio.codec).toBe("aac");
+		expect(
+			await video({
+				getCodec: async () => "vp9",
+				canBeTransparent: async () => false,
+			}),
+		).toEqual({
+			codec: "avc",
+			forceTranscode: true,
+		});
+		for (const value of [0.001, 0.002, 0.003]) {
+			await vi.advanceTimersByTimeAsync(20_000);
+			conversion.onProgress?.(value);
+		}
+		expect(conversion.cancel).not.toHaveBeenCalled();
+		const failed = expect(run).rejects.toThrow("convert this WebM to MP4");
+		await vi.advanceTimersByTimeAsync(30_000);
+		await failed;
+		expect(state.dispose).toHaveBeenCalledOnce();
+		expect(conversion.cancel).toHaveBeenCalledOnce();
+		expect(vi.getTimerCount()).toBe(0);
+		done.resolve();
+	});
+
+	it("refuses an audible WebM when no AAC encoder is available", async () => {
+		const execute = vi.fn();
+		state.conversionInit.mockResolvedValueOnce({
+			isValid: true,
+			execute,
+			discardedTracks: [
+				{
+					reason: "no_encodable_target_codec",
+					track: { isVideoTrack: () => false, isAudioTrack: () => true },
+				},
+			],
+		});
+		await expect(
+			convertVideoToMp4(new Blob(["webm"]), {
+				signal: new AbortController().signal,
+				onProgress: vi.fn(),
+			}),
+		).rejects.toThrow(
+			"This browser can't create MP4 sound. Try Chrome, Edge or Safari on a computer.",
+		);
+		expect(execute).not.toHaveBeenCalled();
+		expect(state.dispose).toHaveBeenCalledOnce();
+	});
 	it("rejects WebM output that would lose an audio track", async () => {
 		const execute = vi.fn();
 		state.conversionInit.mockResolvedValueOnce({
